@@ -1,19 +1,17 @@
 # Funes
 
-Funes is a local, portable memory for software agents. An agent can
-store a decision, a preference, or a lesson in one session and retrieve
-it in another, even if the new query uses different wording.
+Funes is a local, portable semantic memory system for AI agents. It
+allows agents to retain knowledge across sessions, learn from previous
+work and build upon their accumulated experience.
 
-For example, an agent joining a project can look up which database to
-use for integration tests without loading its entire working history.
-The project documentation still describes how to run the tests. Funes
-can sit alongside documentation, skills, and other sources the agent
-already uses. The memory lives in a file that you can keep outside the
-repository and reuse with a different agent or model.
+Each agent can develop its own memory over time, consolidating
+knowledge and retrieving relevant information without loading its
+entire working history. Memories are independent of the underlying AI
+model and can be transferred, shared or reused across different
+agentic environments.
 
-Funes returns the original text. The agent decides what is relevant
-and checks whether it still applies. The name comes from
-Jorge Luis Borges's story *Funes the Memorious*.
+The project takes its name from *Funes the Memorious*, a short story
+by Jorge Luis Borges.
 
 ## Quick start
 
