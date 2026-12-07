@@ -231,14 +231,13 @@ done:
 /**
  * Seed a record with controlled similarity and its actual chronological order.
  * @param db Open fixture database.
- * @param collection Memory collection name.
  * @param text Original reference.
  * @param vector Fixture coordinates.
  * @param order Learning event number.
  * @return Nonzero on success.
  */
-static int kc_seed(kc_embdex_db_t *db, const char *collection, const char *text,
-    const float *vector, unsigned int order)
+static int kc_seed(kc_embdex_db_t *db, const char *text, const float *vector,
+    unsigned int order)
 {
     uint64_t hash = UINT64_C(14695981039346656037);
     char id[17], json[96];
@@ -247,8 +246,8 @@ static int kc_seed(kc_embdex_db_t *db, const char *collection, const char *text,
         hash = (hash ^ *p) * UINT64_C(1099511628211);
     snprintf(id, sizeof(id), "%016" PRIx64, hash);
     snprintf(json, sizeof(json), "{\"n\":1,\"use\":0,\"links\":\"\",\"learned\":%u}", order);
-    return kc_embdex_db_set(db, collection, id, text, vector) == 0 &&
-        kc_embdex_db_meta_set(db, collection, id, json) == 0;
+    return kc_embdex_db_set(db, "funes/memory", id, text, vector) == 0 &&
+        kc_embdex_db_meta_set(db, "funes/memory", id, json) == 0;
 }
 
 /**
@@ -332,10 +331,10 @@ static int kc_relative(const char *path)
     memory = NULL;
     if (kc_embdex_db_open_file(&db, file) != 0) goto done;
     kc_fixture_vector(query, dimension, 0.826, vector);
-    if (!kc_seed(db, "funes/memory", older, vector, 1) || kc_embdex_db_save(db, file) != 0)
+    if (!kc_seed(db, older, vector, 1) || kc_embdex_db_save(db, file) != 0)
         goto done;
     kc_fixture_vector(query, dimension, 0.800, vector);
-    if (!kc_seed(db, "funes/memory", newer, vector, 2) || kc_embdex_db_save(db, control) != 0)
+    if (!kc_seed(db, newer, vector, 2) || kc_embdex_db_save(db, control) != 0)
         goto done;
     kc_embdex_db_close(db);
     db = NULL;
@@ -345,24 +344,24 @@ static int kc_relative(const char *path)
         snprintf(text, sizeof(text), "Unrelated fixture observation %u", i);
         kc_fixture_vector(query, dimension, 0.34 + 0.31 * ((i * 829U) % 2053U) / 2053.0,
             vector);
-        if (!kc_seed(db, "funes/memory", text, vector, i)) goto done;
+        if (!kc_seed(db, text, vector, i)) goto done;
     }
     kc_fixture_vector(query, dimension, 0.800, vector);
-    if (!kc_seed(db, "funes/memory", newer, vector, 2051) || kc_embdex_db_save(db, file) != 0)
+    if (!kc_seed(db, newer, vector, 2051) || kc_embdex_db_save(db, file) != 0)
         goto done;
     kc_embdex_db_close(db);
     db = NULL;
     if (!kc_ordered(file, older, newer, 2) ||
         kc_embdex_db_open_file(&db, file) != 0) goto done;
     kc_fixture_vector(query, dimension, 0.675, vector);
-    if (!kc_seed(db, "funes/memory", partial, vector, 2050) || kc_embdex_db_save(db, file) != 0)
+    if (!kc_seed(db, partial, vector, 2050) || kc_embdex_db_save(db, file) != 0)
         goto done;
     kc_embdex_db_close(db);
     db = NULL;
     if (!kc_ordered(file, older, newer, 3) ||
         kc_embdex_db_open_file(&db, file) != 0) goto done;
     kc_fixture_vector(query, dimension, 0.720, vector);
-    if (!kc_seed(db, "funes/memory", partial, vector, 2050) || kc_embdex_db_save(db, file) != 0)
+    if (!kc_seed(db, partial, vector, 2050) || kc_embdex_db_save(db, file) != 0)
         goto done;
     kc_embdex_db_close(db);
     db = NULL;
@@ -494,11 +493,11 @@ static int kc_failure(const char *path)
 }
 
 /**
- * Reject a legacy prototype file without replacing it.
+ * Reject a foreign collection without replacing it.
  * @param path Disposable base path.
- * @return Nonzero if legacy data survives the rejection.
+ * @return Nonzero if the foreign file survives the rejection.
  */
-static int kc_legacy(const char *path)
+static int kc_foreign(const char *path)
 {
     kc_embdex_db_t *db = NULL;
     kc_funes_t *memory = NULL;
@@ -506,17 +505,17 @@ static int kc_legacy(const char *path)
     const float vector[] = {1.0f, 0.0f};
     int ok = 0;
 
-    snprintf(name, sizeof(name), "%s.legacy", path);
+    snprintf(name, sizeof(name), "%s.foreign", path);
     if (kc_embdex_db_open_file(&db, name) == 0 &&
-        kc_embdex_db_collection(db, "tr2/agent/project", "fixture", 2,
+        kc_embdex_db_collection(db, "other/memory", "fixture", 2,
             KC_HNSW_METRIC_COSINE) == 0 &&
-        kc_embdex_db_set(db, "tr2/agent/project", "one", "legacy", vector) == 0 &&
+        kc_embdex_db_set(db, "other/memory", "one", "foreign", vector) == 0 &&
         kc_embdex_db_save(db, name) == 0) {
         kc_embdex_db_close(db);
         db = NULL;
         ok = kc_funes_open(&memory, name) == KC_FUNES_EFORMAT &&
             kc_embdex_db_open_file(&db, name) == 0 &&
-            kc_embdex_db_dimension(db, "tr2/agent/project") == 2;
+            kc_embdex_db_dimension(db, "other/memory") == 2;
     }
     kc_embdex_db_close(db);
     db = NULL;
@@ -532,60 +531,30 @@ static int kc_legacy(const char *path)
 }
 
 /**
- * Preserve the compatible prototype namespace without rewriting its format.
- * @param path Existing Funes fixture used to read the embedding identity.
- * @return Nonzero if the old and new identifiers remain isolated.
+ * Reject a file containing a Funes collection alongside another collection.
+ * @param path Disposable fixture base path.
+ * @return Nonzero if opening the mixed file fails.
  */
-static int kc_compatible(const char *path)
+static int kc_mixed(const char *path)
 {
-    const char *legacy = "tr3/memory", *current = "funes/memory", *space = NULL;
-    const char *text = "A previously learned fact.";
-    kc_embdex_db_t *source = NULL, *db = NULL;
+    kc_embdex_db_t *db = NULL;
     kc_funes_t *memory = NULL;
-    kc_probe_t probe = {.wanted = text};
-    float *vector = NULL;
-    size_t dimension = 0;
     char file[1024];
     int ok = 0;
 
-    snprintf(file, sizeof(file), "%s.compatible", path);
-    if (kc_embdex_db_open_file(&source, path) != 0 ||
-        kc_embdex_db_collection_count(source) != 1 ||
-        kc_embdex_db_meta_get(source, current, "space", &space) != 0 ||
-        space == NULL || kc_emb_embed(text, &vector, &dimension) != 0 ||
-        kc_embdex_db_open_file(&db, file) != 0 ||
-        kc_embdex_db_collection(db, legacy, kc_emb_version(), dimension,
-            KC_HNSW_METRIC_COSINE) != 0 ||
-        kc_embdex_db_meta_set(db, legacy, "space", space) != 0 ||
-        !kc_seed(db, legacy, text, vector, 1) ||
-        kc_embdex_db_meta_set(db, legacy, "learn-order", "{\"n\":1}") != 0 ||
-        kc_embdex_db_save(db, file) != 0) goto done;
-    kc_embdex_db_close(db);
-    db = NULL;
-    if (kc_funes_open(&memory, file) != 0 ||
-        kc_funes_search(memory, text, kc_capture, &probe) != 0 || !probe.found ||
-        kc_funes_learn(memory, "A new memory in the older file.") != 0) goto done;
-    kc_funes_close(memory);
-    memory = NULL;
-    if (kc_funes_open(&memory, file) != 0 ||
-        kc_funes_get(memory, "A new memory in the older file.", NULL, NULL) != 0)
-        goto done;
-    kc_funes_close(memory);
-    memory = NULL;
+    snprintf(file, sizeof(file), "%s.mixed", path);
     if (kc_embdex_db_open_file(&db, file) != 0 ||
-        kc_embdex_db_collection_count(db) != 1 ||
-        kc_embdex_db_dimension(db, legacy) != dimension ||
-        kc_embdex_db_collection(db, current, kc_emb_version(), dimension,
+        kc_embdex_db_collection(db, "funes/memory", "fixture", 2,
             KC_HNSW_METRIC_COSINE) != 0 ||
-        kc_embdex_db_save(db, file) != 0) goto done;
+        kc_embdex_db_collection(db, "other/memory", "fixture", 2,
+            KC_HNSW_METRIC_COSINE) != 0 || kc_embdex_db_save(db, file) != 0)
+        goto done;
     kc_embdex_db_close(db);
     db = NULL;
     ok = kc_funes_open(&memory, file) == KC_FUNES_EFORMAT;
 done:
     kc_funes_close(memory);
     kc_embdex_db_close(db);
-    kc_embdex_db_close(source);
-    kc_emb_free(vector);
     return ok;
 }
 
@@ -924,7 +893,7 @@ int main(int argc, char **argv)
     if (!memory)
         fprintf(stderr, "memory: graph=%d configuration=%d semantic recency=%d\n",
             graph, config, relative);
-    int failure = kc_failure(argv[1]) && kc_legacy(argv[1]) && kc_compatible(argv[1]);
+    int failure = kc_failure(argv[1]) && kc_foreign(argv[1]) && kc_mixed(argv[1]);
     int surface = kc_surface_test(argv[1]) && kc_crud_surface(argv[1]);
     int crud = kc_crud_test(argv[1]);
     int failed = !version + !help + !memory + !failure + !surface + !crud;
@@ -934,7 +903,7 @@ int main(int argc, char **argv)
         help ? "PASS" : "FAIL");
     printf("[%s] memory: learn, search traces, recency, graph and file isolation\n",
         memory ? "PASS" : "FAIL");
-    printf("[%s] memory: format compatibility, mixed stores and failed writes\n",
+    printf("[%s] memory: foreign stores, mixed stores and failed writes\n",
         failure ? "PASS" : "FAIL");
     printf("[%s] CLI and MCP: shared memory and pinned file\n",
         surface ? "PASS" : "FAIL");

@@ -23,6 +23,7 @@ candidate index can change results even when the ranking rules match.
 
 ## State of one memory
 
+Funes files contain exactly one collection, named `funes/memory`.
 Each store has independent settings, a sequence for first learning
 events, and aggregate search and miss counts. Each record holds
 original text, an embedding, its initial learning order, a count of
@@ -105,8 +106,7 @@ matches learned strictly later than the candidate. For a later match
 with similarity `x`, its contribution is `(x - floor) / (peak - floor)`,
 where `peak` is the highest direct similarity and `floor` is the search
 threshold. If the peak equals the floor, there is no positive
-contribution. Records without known learning order get no recency
-bonus and do not contribute distance. Linked results do not contribute.
+contribution. Linked results do not contribute.
 
 The shipped implementation uses cosine thresholds of 0.675 for learning,
 0.665 for searching, and 0.78 for building associations. For reproducible

@@ -58,8 +58,7 @@ to its similarity to the query. For example, a later match halfway
 between the similarity threshold and the strongest direct match adds
 half a unit of distance. The recency bonus is divided by one plus the
 accumulated distance. A match with no later eligible matches gets the
-full configured bonus. A record without a known learning order gets
-no bonus. Exact text matches take precedence over ranking boosts.
+full configured bonus. Exact text matches take precedence over ranking boosts.
 
 For the same set of direct matches, inserting unrelated memories between
 two learning events leaves this calculation unchanged. Indirect matches
@@ -98,7 +97,6 @@ against the same file. Search is a writer because it persists recall
 activity. A successful search records a count even on a miss; it does
 not store the query text.
 
-New stores identify their collection as `funes/memory`. Compatible files
-already saved as `tr3/memory` remain readable and writable under their
-original identifier. Opening or updating one does not migrate it.
-Files that mix the identifiers or use an incompatible format are rejected.
+Funes stores memories in one collection named `funes/memory`.
+It rejects files with any other collection or with more than one
+collection and does not change them.
