@@ -1,6 +1,6 @@
 {
     "name": "funes",
-    "version": "0.0.0",
+    "version": "0.1.0",
     "description": "Portable associative memory for agents",
     "author": "KaisarCode",
     "license": "LGPL-3.0-only",
