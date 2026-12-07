@@ -43,9 +43,9 @@ unrelated entries in between does not change the recency calculation.
 The [memory guide](memory.md#what-decays-is-the-recency-bonus) explains
 the rule and links to the regression tests.
 
-A developer can keep decisions, preferences, and lessons in one
-portable file outside a project's source tree. An agent can consult
-that file in a later session alongside the project documentation.
+An agent can keep decisions, preferences, and lessons in one
+portable file outside a project's source tree and consult it in
+a later session alongside the project documentation.
 Funes returns the original entries and leaves interpretation and
 answer generation to the caller.
 

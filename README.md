@@ -1,9 +1,8 @@
 # Funes
 
-Funes gives people and software agents a local memory they can carry
-between sessions. Store a decision, a preference, or a lesson once.
-Later, describe what you need in your own words and Funes can retrieve
-related entries even when the wording is different.
+Funes is a local, portable memory for software agents. An agent can
+store a decision, a preference, or a lesson in one session and retrieve
+it in another, even if the new query uses different wording.
 
 For example, an agent joining a project can look up which database to
 use for integration tests without loading its entire working history.
@@ -12,8 +11,8 @@ can sit alongside documentation, skills, and other sources the agent
 already uses. The memory lives in a file that you can keep outside the
 repository and reuse with a different agent or model.
 
-Funes returns the original text. The person or agent reading it decides
-what is relevant and checks whether it still applies. The name comes from
+Funes returns the original text. The agent decides what is relevant
+and checks whether it still applies. The name comes from
 Jorge Luis Borges's story *Funes the Memorious*.
 
 ## Quick start

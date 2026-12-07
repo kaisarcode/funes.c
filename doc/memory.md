@@ -1,8 +1,8 @@
 # How memory works
 
-Funes stores text that a person or an agent explicitly chooses to
-keep. It finds related entries from a query, returns their original
-text, and records how they were retrieved. The record of a search can
+Funes stores text that an agent explicitly chooses to retain.
+It finds related entries from a query, returns their original text,
+and records how they were retrieved. The record of a search can
 change what a later search brings back, even when no new text was
 learned.
 
@@ -14,7 +14,7 @@ not validate its ranking algorithm.
 ## A cue can lead to another memory
 
 In experiments on free recall, both semantic and temporal proximity
-can affect which item a person recalls next. These are distinct
+can affect the order of recall. These are distinct
 relationships, as [Howard and Kahana's recall study](https://www.sciencedirect.com/science/article/pii/S0749596X01927986)
 illustrates.
 
@@ -49,8 +49,8 @@ order. The direct-match boost uses the use count, not the learning count.
 addresses human recency and temporal contiguity. Funes borrows the
 distinction between when an item was learned and the context in which
 it is recalled. Its context is the set of direct matches for the current
-query. It does not reconstruct a person's experience or implement
-that model.
+query. It does not reconstruct lived experience or implement that
+model.
 
 Funes orders eligible direct matches by when they were first learned.
 Each later match contributes to an older match's distance in proportion
