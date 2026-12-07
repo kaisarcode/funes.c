@@ -43,6 +43,7 @@ separate.
 
 ## Documentation
 
+- [Architecture and memory protocol](doc/architecture.md): engine behavior, reimplementation, and agent queries.
 - [Build and test](doc/build.md): prerequisites, targets, and packaging.
 - [Command-line reference](doc/cli.md): inspect, revise, forget, and configure memories.
 - [Connect an agent or application](doc/integration.md): startup, MCP, C, and WebAssembly.
