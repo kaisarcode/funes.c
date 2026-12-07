@@ -21,7 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KC_MEMORIES "tr3/memory"
+#define KC_MEMORIES "funes/memory"
+#define KC_LEGACY_MEMORIES "tr3/memory"
 #define KC_ID_SIZE 17
 #define KC_DEFAULT_RESULTS 6
 #define KC_DEFAULT_CANDIDATES 12
@@ -35,6 +36,7 @@
 struct kc_funes {
     kc_embdex_db_t *db;
     char *path;
+    const char *collection;
     kc_funes_config_t config;
     int invalid;
 };
@@ -195,8 +197,8 @@ static int kc_limits_read(kc_funes_t *memory)
     memory->config.results = KC_DEFAULT_RESULTS;
     memory->config.recency = KC_DEFAULT_RECENCY;
     memory->config.reinforcement = KC_DEFAULT_REINFORCEMENT;
-    if (kc_embdex_db_dimension(memory->db, KC_MEMORIES) == 0) return 0;
-    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "limits", &p) != 0)
+    if (kc_embdex_db_dimension(memory->db, memory->collection) == 0) return 0;
+    if (kc_embdex_db_meta_get(memory->db, memory->collection, "limits", &p) != 0)
         return KC_FUNES_ESTORE;
     if (p == NULL) return 0;
     if (strncmp(p, "{\"candidates\":", 14) != 0) return KC_FUNES_EFORMAT;
@@ -230,7 +232,7 @@ static int kc_node_read(kc_funes_t *memory, const char *id, kc_node_t *node,
     const char *p = NULL;
 
     memset(node, 0, sizeof(*node));
-    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, id, &p) != 0)
+    if (kc_embdex_db_meta_get(memory->db, memory->collection, id, &p) != 0)
         return KC_FUNES_ESTORE;
     if (p == NULL) return 1;
     if (strncmp(p, "{\"n\":", 5) != 0) return KC_FUNES_EFORMAT;
@@ -309,7 +311,7 @@ static int kc_node_write(kc_funes_t *memory, const char *id,
         snprintf(json + size, capacity - size, "\",\"learned\":%u}",
             node->learned);
     else memcpy(json + size, "\"}", 3);
-    status = kc_embdex_db_meta_set(memory->db, KC_MEMORIES, id, json) == 0 ?
+    status = kc_embdex_db_meta_set(memory->db, memory->collection, id, json) == 0 ?
         KC_FUNES_OK : KC_FUNES_ESTORE;
     free(json);
     return status;
@@ -509,7 +511,7 @@ static int kc_expand(kc_search_t *search, double floor)
         kc_edge_t *edge = &node.edges[i];
         size_t old = search->count;
 
-        if (kc_embdex_db_get(search->memory->db, KC_MEMORIES,
+        if (kc_embdex_db_get(search->memory->db, memory->collection,
                 edge->id, kc_hit_one, search) != 0) {
             status = KC_FUNES_ESTORE;
             break;
@@ -551,6 +553,7 @@ void kc_funes_close(kc_funes_t *memory)
 int kc_funes_open(kc_funes_t **out, const char *path)
 {
     kc_funes_t *memory;
+    size_t collections;
     int status = KC_FUNES_ESTORE;
 
     if (out == NULL) return KC_FUNES_EINVAL;
@@ -565,7 +568,9 @@ int kc_funes_open(kc_funes_t **out, const char *path)
     }
     strcpy(memory->path, path);
     if (kc_embdex_db_open_file(&memory->db, path) != 0) goto fail;
-    if (kc_embdex_db_collection_count(memory->db) == 0) {
+    collections = kc_embdex_db_collection_count(memory->db);
+    memory->collection = KC_MEMORIES;
+    if (collections == 0) {
         FILE *existing = fopen(path, "rb");
 
         if (existing != NULL) {
@@ -575,13 +580,17 @@ int kc_funes_open(kc_funes_t **out, const char *path)
         }
         if (errno != ENOENT) goto fail;
     }
-    for (size_t i = 0; i < kc_embdex_db_collection_count(memory->db); i++) {
-        const char *name = kc_embdex_db_collection_name(memory->db, i);
+    if (collections != 0) {
+        const char *name = kc_embdex_db_collection_name(memory->db, 0);
 
-        if (name == NULL || strcmp(name, KC_MEMORIES) != 0) {
+        if (collections != 1 || name == NULL ||
+            (strcmp(name, KC_MEMORIES) != 0 &&
+                strcmp(name, KC_LEGACY_MEMORIES) != 0)) {
             status = KC_FUNES_EFORMAT;
             goto fail;
         }
+        if (strcmp(name, KC_LEGACY_MEMORIES) == 0)
+            memory->collection = KC_LEGACY_MEMORIES;
     }
     status = kc_limits_read(memory);
     if (status != 0) goto fail;
@@ -603,20 +612,20 @@ fail:
 static int kc_space(kc_funes_t *memory, size_t dimension, int create)
 {
     const char *stored = NULL;
-    size_t current = kc_embdex_db_dimension(memory->db, KC_MEMORIES);
+    size_t current = kc_embdex_db_dimension(memory->db, memory->collection);
     const char *space = "{\"model\":\"libemb-" KC_FUNES_EMB_REF "\"}";
 
     if (current == 0) {
         if (!create) return 1;
-        if (kc_embdex_db_collection(memory->db, KC_MEMORIES,
+        if (kc_embdex_db_collection(memory->db, memory->collection,
                 kc_emb_version(), dimension, KC_HNSW_METRIC_COSINE) != 0 ||
-            kc_embdex_db_meta_set(memory->db, KC_MEMORIES, "space", space) != 0)
+            kc_embdex_db_meta_set(memory->db, memory->collection, "space", space) != 0)
             return KC_FUNES_ESTORE;
         return KC_FUNES_OK;
     }
     if (current != dimension ||
-        kc_embdex_db_metric(memory->db, KC_MEMORIES) != KC_HNSW_METRIC_COSINE ||
-        kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "space", &stored) != 0 ||
+        kc_embdex_db_metric(memory->db, memory->collection) != KC_HNSW_METRIC_COSINE ||
+        kc_embdex_db_meta_get(memory->db, memory->collection, "space", &stored) != 0 ||
         stored == NULL || strcmp(stored, space) != 0)
         return KC_FUNES_ESPACE;
     return KC_FUNES_OK;
@@ -660,7 +669,7 @@ int kc_funes_set_config(kc_funes_t *memory, const kc_funes_config_t *config)
             "{\"candidates\":%u,\"results\":%u,\"recency\":%u,\"reinforcement\":%u}",
             config->candidates, config->results, config->recency,
             config->reinforcement);
-        if (kc_embdex_db_meta_set(memory->db, KC_MEMORIES, "limits", json) != 0 ||
+        if (kc_embdex_db_meta_set(memory->db, memory->collection, "limits", json) != 0 ||
             kc_embdex_db_save(memory->db, memory->path) != 0)
             status = KC_FUNES_ESTORE;
     }
@@ -701,7 +710,7 @@ static int kc_note_search(kc_funes_t *memory, int hit)
     unsigned int searches = 0, misses = 0;
     char json[64];
 
-    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "searches", &p) != 0)
+    if (kc_embdex_db_meta_get(memory->db, memory->collection, "searches", &p) != 0)
         return KC_FUNES_ESTORE;
     if (p != NULL) {
         if (strncmp(p, "{\"n\":", 5) != 0) return KC_FUNES_EFORMAT;
@@ -715,7 +724,7 @@ static int kc_note_search(kc_funes_t *memory, int hit)
     if (searches < UINT_MAX) searches++;
     if (!hit && misses < UINT_MAX) misses++;
     snprintf(json, sizeof(json), "{\"n\":%u,\"misses\":%u}", searches, misses);
-    return kc_embdex_db_meta_set(memory->db, KC_MEMORIES, "searches", json) == 0 ?
+    return kc_embdex_db_meta_set(memory->db, memory->collection, "searches", json) == 0 ?
         KC_FUNES_OK : KC_FUNES_ESTORE;
 }
 
@@ -731,7 +740,7 @@ static int kc_learn_order(kc_funes_t *memory, unsigned int *learned)
     unsigned int order = 0;
     char json[32];
 
-    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "learn-order", &p) != 0)
+    if (kc_embdex_db_meta_get(memory->db, memory->collection, "learn-order", &p) != 0)
         return KC_FUNES_ESTORE;
     if (p != NULL) {
         if (strncmp(p, "{\"n\":", 5) != 0) return KC_FUNES_EFORMAT;
@@ -742,7 +751,7 @@ static int kc_learn_order(kc_funes_t *memory, unsigned int *learned)
     if (order == UINT_MAX) return KC_FUNES_ESTORE;
     *learned = order + 1;
     snprintf(json, sizeof(json), "{\"n\":%u}", *learned);
-    return kc_embdex_db_meta_set(memory->db, KC_MEMORIES, "learn-order",
+    return kc_embdex_db_meta_set(memory->db, memory->collection, "learn-order",
         json) == 0 ? KC_FUNES_OK : KC_FUNES_ESTORE;
 }
 
@@ -838,7 +847,7 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
     kc_id(text, id);
     status = kc_space(memory, dimension, 0);
     if (status < 0) goto done;
-    if (status == 0 && kc_embdex_db_search(memory->db, KC_MEMORIES, vector,
+    if (status == 0 && kc_embdex_db_search(memory->db, memory->collection, vector,
             memory->config.candidates, floor, NULL, kc_hit, &search) != 0) {
         status = KC_FUNES_ESTORE;
         goto done;
@@ -853,12 +862,12 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
         if (status == 0) {
             const char *expected = text;
 
-            if (kc_embdex_db_get(memory->db, KC_MEMORIES, id,
+            if (kc_embdex_db_get(memory->db, memory->collection, id,
                     kc_exact, &expected) != 0 || expected != NULL) {
                 status = KC_FUNES_EFORMAT;
                 goto done;
             }
-            if (kc_embdex_db_get(memory->db, KC_MEMORIES, id,
+            if (kc_embdex_db_get(memory->db, memory->collection, id,
                     kc_hit_one, &search) != 0) {
                 status = KC_FUNES_ESTORE;
                 goto done;
@@ -883,7 +892,7 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
     if (learn && fresh) {
         status = kc_learn_order(memory, &current.learned);
         if (status != 0) goto invalidate;
-        if (kc_embdex_db_set(memory->db, KC_MEMORIES, id, text, vector) != 0)
+        if (kc_embdex_db_set(memory->db, memory->collection, id, text, vector) != 0)
             goto write_failure;
     }
     if (learn && current.times < UINT_MAX) current.times++;
@@ -993,7 +1002,7 @@ static int kc_lookup_ref(const kc_embdex_entry_t *entry, double score,
 static int kc_lookup(kc_funes_t *memory, const char *id, kc_lookup_t *lookup)
 {
     lookup->status = KC_FUNES_NOT_FOUND;
-    if (kc_embdex_db_get(memory->db, KC_MEMORIES, id,
+    if (kc_embdex_db_get(memory->db, memory->collection, id,
             kc_lookup_ref, lookup) != 0) return KC_FUNES_ESTORE;
     return lookup->status;
 }
@@ -1068,7 +1077,7 @@ int kc_funes_list(kc_funes_t *memory, size_t offset, size_t limit,
         return KC_FUNES_EINVAL;
     status = kc_space(memory, kc_emb_dimension(), 0);
     if (status != 0) return status > 0 ? 0 : status;
-    if (kc_embdex_db_records(memory->db, KC_MEMORIES, NULL, 0, SIZE_MAX,
+    if (kc_embdex_db_records(memory->db, memory->collection, NULL, 0, SIZE_MAX,
             kc_list_record, &list, &total) != 0) return KC_FUNES_ESTORE;
     return list.lookup.status;
 }
@@ -1122,7 +1131,7 @@ static int kc_unlink(kc_funes_t *memory, const char *id)
     size_t total;
     int status;
 
-    status = kc_embdex_db_records(memory->db, KC_MEMORIES, NULL, 0, SIZE_MAX,
+    status = kc_embdex_db_records(memory->db, memory->collection, NULL, 0, SIZE_MAX,
         kc_unlink_record, &unlink, &total) == 0 ?
         unlink.status : KC_FUNES_ESTORE;
     for (size_t i = 0; i < unlink.count && status == 0; i++) {
@@ -1156,7 +1165,7 @@ static int kc_reconnect(kc_funes_t *memory, const char *text,
     kc_search_t search = {.memory = memory, .input = text, .id = id};
     int status;
 
-    status = kc_embdex_db_search(memory->db, KC_MEMORIES, vector,
+    status = kc_embdex_db_search(memory->db, memory->collection, vector,
         memory->config.candidates, KC_ASSOCIATION_FLOOR, NULL,
         kc_hit, &search) == 0 ? search.status : KC_FUNES_ESTORE;
     for (size_t i = 0; i < search.count && status == 0; i++) {
@@ -1208,11 +1217,11 @@ static int kc_edit(kc_funes_t *memory, const char *text,
         if (status != 0) goto done;
     }
     status = kc_unlink(memory, id);
-    if (status == 0 && kc_embdex_db_del(memory->db, KC_MEMORIES, id) != 0)
+    if (status == 0 && kc_embdex_db_del(memory->db, memory->collection, id) != 0)
         status = KC_FUNES_ESTORE;
     if (status == 0 && replacement != NULL) {
         status = kc_reconnect(memory, replacement, next, vector, &current);
-        if (status == 0 && kc_embdex_db_set(memory->db, KC_MEMORIES, next,
+        if (status == 0 && kc_embdex_db_set(memory->db, memory->collection, next,
                 replacement, vector) != 0) status = KC_FUNES_ESTORE;
         if (status == 0) status = kc_node_write(memory, next, &current);
     }

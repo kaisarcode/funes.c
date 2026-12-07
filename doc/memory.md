@@ -96,5 +96,9 @@ that a claim is true or still current.
 Close the memory before copying it, and do not run competing writers
 against the same file. Search is a writer because it persists recall
 activity. A successful search records a count even on a miss; it does
-not store the query text. Incompatible older formats are rejected
-rather than silently converted.
+not store the query text.
+
+New stores identify their collection as `funes/memory`. Compatible files
+already saved as `tr3/memory` remain readable and writable under their
+original identifier. Opening or updating one does not migrate it.
+Files that mix the identifiers or use an incompatible format are rejected.
