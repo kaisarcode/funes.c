@@ -3,7 +3,7 @@
 ##
 ## Author:  KaisarCode
 ## Website: https://kaisarcode.com
-## License: Pending project license selection.
+## License: https://www.gnu.org/licenses/lgpl-3.0.html
 
 .DEFAULT_GOAL := native
 
@@ -234,7 +234,8 @@ pack:
 		mkdir -p "$$out/licenses/embdex" "$$out/licenses/libemb" dist; \
 		while IFS= read -r file; do cp "bin/$(TARGET)/$$file" "$$out/"; done \
 			< ".build/$(TARGET)/package.files"; \
-		cp src/libfunes.h "$$out/"; \
+		cp src/libfunes.h "$out/"; \
+		cp LICENSE COPYING "$out/"; \
 		cp "$(DEP_PATH_embdex)/LICENSE" "$(DEP_PATH_embdex)/COPYING" "$$out/licenses/embdex/"; \
 		cp "$(DEP_PATH_libemb)/LICENSE" "$(DEP_PATH_libemb)/COPYING" "$$out/licenses/libemb/"; \
 		for dep in libhnsw libkv libmmap; do \

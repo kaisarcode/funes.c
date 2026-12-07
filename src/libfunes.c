@@ -2,9 +2,9 @@
  * libfunes.c - Funes.
  * Summary: Report the manifest version of the compiled library.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #include "libfunes.h"

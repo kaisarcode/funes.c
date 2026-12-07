@@ -3,7 +3,7 @@
     "version": "0.0.0",
     "description": "Portable associative memory for agents",
     "author": "KaisarCode",
-    "license": null,
+    "license": "LGPL-3.0-only",
     "website": "https://kaisarcode.com",
     "repository": "https://gitlab.com/kaisarcode/funes.c",
     "level": 1,

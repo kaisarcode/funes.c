@@ -2,9 +2,9 @@
  * funes.c - Funes.
  * Summary: Submit plain text to a persistent scoped memory.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #include "surface.h"

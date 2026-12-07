@@ -3,7 +3,7 @@
 #
 # Author:  KaisarCode
 # Website: https://kaisarcode.com
-# License: Pending project license selection.
+# License: https://www.gnu.org/licenses/lgpl-3.0.html
 
 cmake_minimum_required(VERSION 3.19)
 project(funes LANGUAGES C CXX)

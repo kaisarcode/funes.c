@@ -2,9 +2,9 @@
  * test-wasm.mjs - Funes.
  * Summary: Verify associative recall in the distributed WASM module.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 import assert from "node:assert/strict";

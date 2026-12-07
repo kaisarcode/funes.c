@@ -2,9 +2,9 @@
  * libfunes.h - Funes.
  * Summary: Learn and recall knowledge in a portable memory file.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #ifndef KC_FUNES_H

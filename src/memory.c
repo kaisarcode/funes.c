@@ -2,9 +2,9 @@
  * memory.c - Funes.
  * Summary: Retrieve and reinforce memories in one portable file.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #include "libfunes.h"

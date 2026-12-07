@@ -2,9 +2,9 @@
  * surface.h - Funes.
  * Summary: Shared contracts for the terminal and MCP interfaces.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #ifndef KC_FUNES_SURFACE_H

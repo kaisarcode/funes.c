@@ -2,9 +2,9 @@
  * test.c - Funes.
  * Summary: Exercise natural text, persistence and both public surfaces.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #include "libfunes.h"

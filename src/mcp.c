@@ -2,9 +2,9 @@
  * mcp.c - Funes.
  * Summary: Expose a single file memory over MCP stdio.
  *
- * Author:  KaisarCode
+ * Author: KaisarCode
  * Website: https://kaisarcode.com
- * License: Pending project license selection.
+ * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
 #include "surface.h"
