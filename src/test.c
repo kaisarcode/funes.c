@@ -618,13 +618,29 @@ static int kc_surface_test(const char *path)
     snprintf(db, sizeof(db), "%s.surface", path);
     snprintf(input, sizeof(input), "%s.input", path);
     snprintf(output, sizeof(output), "%s.output", path);
-    snprintf(cmd, sizeof(cmd), KC_TEST_CLI " config %s 24 18 55 10", db);
+    const char *invalid[] = {
+        "--results", "--unknown 8", "-r -1", "-c 999999999999999999999999",
+        "24 18", "-f 2 --reinforcement 3", "--results 28 --candidates 27"
+    };
+
+    snprintf(cmd, sizeof(cmd),
+        KC_TEST_CLI " config %s --recency 50 --results 16"
+        " --reinforcement 15 --candidates 24", db);
     if (system(cmd) != 0) return 0;
+    snprintf(cmd, sizeof(cmd), KC_TEST_CLI " config %s -r 55 -c 26 -n 17 -f 10", db);
+    if (system(cmd) != 0) return 0;
+    snprintf(cmd, sizeof(cmd), KC_TEST_CLI " config %s --results 18", db);
+    if (system(cmd) != 0) return 0;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        snprintf(cmd, sizeof(cmd), KC_TEST_CLI " config %s %s" KC_TEST_OUTPUT,
+            db, invalid[i]);
+        if (system(cmd) <= 0) return 0;
+    }
     snprintf(cmd, sizeof(cmd), KC_TEST_CLI " config %s > %s", db, output);
     if (system(cmd) != 0) return 0;
     stream = fopen(output, "rb");
     if (stream == NULL) return 0;
-    ok = fgets(line, sizeof(line), stream) != NULL && strstr(line, "candidates=24") &&
+    ok = fgets(line, sizeof(line), stream) != NULL && strstr(line, "candidates=26") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "results=18") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "recency=55") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "reinforcement=10");
@@ -837,6 +853,8 @@ int main(int argc, char **argv)
         system(KC_TEST_CLI " --help" KC_TEST_OUTPUT) == 0 &&
         system(KC_TEST_CLI " -v" KC_TEST_OUTPUT) == 0 &&
         system(KC_TEST_CLI " --version" KC_TEST_OUTPUT) == 0 &&
+        system(KC_TEST_CLI " config -h" KC_TEST_OUTPUT) == 0 &&
+        system(KC_TEST_CLI " config --help" KC_TEST_OUTPUT) == 0 &&
         system(KC_TEST_CLI " --unknown" KC_TEST_OUTPUT) > 0 &&
         kc_init_test(argv[1]);
     int graph = kc_memory_test(argv[1]) && kc_links(argv[1]) &&

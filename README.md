@@ -80,15 +80,19 @@ unrelated Embdex collections.
 
 ```sh
 funes config memory.db
-funes config memory.db 48 12
-funes config memory.db 48 12 50 15
+funes config memory.db --candidates 48 --results 12
+funes config memory.db -c 48 -n 12 -r 50 -f 15
+funes config memory.db --recency 0
+funes config --help
 ```
 
-The first command shows the effective settings. The second saves the
-candidate and result budgets. The third also sets the recency and
-reinforcement boosts, in thousandths of a similarity point (0 disables a
-boost). Defaults are 12 candidates, 6 results, and boosts of 50 and 15.
+Without options, the command shows the effective settings. Use
+`-c|--candidates` and `-n|--results` for the candidate and result budgets.
+Use `-r|--recency` and `-f|--reinforcement` for boosts in thousandths of a
+similarity point (0 disables a boost). Defaults are 12 candidates, 6 results, and boosts of 50 and 15.
 Results must be positive and no greater than the candidate budget.
+Options can appear in any order. Unspecified settings keep their current
+values. Invalid or repeated options do not change the settings.
 
 Settings are saved inside the memory file. They also apply when the file
 is opened through C, WASM, or MCP. The candidate budget bounds direct

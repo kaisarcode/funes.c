@@ -38,7 +38,7 @@ static void kc_help(void)
         "    funes revise FILE TEXT REPLACEMENT\n"
         "    funes forget FILE TEXT\n"
         "    funes mcp FILE\n"
-        "    funes config FILE [CANDIDATES RESULTS [RECENCY REINFORCEMENT]]\n"
+        "    funes config <file> [options]\n"
         "    funes -h|--help\n"
         "    funes -v|--version\n\n"
         "Commands:\n"
@@ -50,7 +50,27 @@ static void kc_help(void)
         "    revise  Correct an exact memory.\n"
         "    forget  Remove an exact memory.\n"
         "    mcp     Serve the memory via standard input and output.\n"
-        "    config  Show or save settings for this memory.");
+        "    config  Show or save settings for this memory.\n\n"
+        "Options:\n"
+        "  -h, --help     Show this help\n"
+        "  -v, --version  Show version\n\n"
+        "Run 'funes config --help' for configuration options.");
+}
+
+/**
+ * Print options for per-file settings.
+ * @return void
+ */
+static void kc_config_help(void)
+{
+    puts("Usage: funes config <file> [options]\n\n"
+        "Without options, show the current settings.\n\n"
+        "Options:\n"
+        "  -c, --candidates <n>       Maximum candidates considered\n"
+        "  -n, --results <n>         Maximum memories returned\n"
+        "  -r, --recency <n>         Recency boost (0 disables)\n"
+        "  -f, --reinforcement <n>   Reinforcement boost (0 disables)\n"
+        "  -h, --help                Show this help");
 }
 
 /**
@@ -192,11 +212,31 @@ static int kc_configure(kc_funes_t *memory, int argc, char **argv)
     int status = kc_funes_get_config(memory, &config);
 
     if (status != 0) return status;
-    if (argc >= 5 && (!kc_config_number(argv[3], &config.candidates) ||
-            !kc_config_number(argv[4], &config.results))) return KC_FUNES_EINVAL;
-    if (argc == 7 && (!kc_config_number(argv[5], &config.recency) ||
-            !kc_config_number(argv[6], &config.reinforcement))) return KC_FUNES_EINVAL;
-    if (argc != 3) return kc_funes_set_config(memory, &config);
+    if (argc > 3) {
+        const char *short_names[] = {"-c", "-n", "-r", "-f"};
+        const char *long_names[] = {
+            "--candidates", "--results", "--recency", "--reinforcement"
+        };
+        unsigned int *values[] = {
+            &config.candidates, &config.results, &config.recency,
+            &config.reinforcement
+        };
+        unsigned int seen = 0;
+        const size_t count = sizeof(values) / sizeof(values[0]);
+
+        for (int i = 3; i < argc; i += 2) {
+            size_t option = 0;
+
+            while (option < count &&
+                strcmp(argv[i], short_names[option]) != 0 &&
+                strcmp(argv[i], long_names[option]) != 0) option++;
+            if (option == count || (seen & (1u << option)) ||
+                !kc_config_number(argv[i + 1], values[option]))
+                return KC_FUNES_EINVAL;
+            seen |= 1u << option;
+        }
+        return kc_funes_set_config(memory, &config);
+    }
     printf("candidates=%u\nresults=%u\nrecency=%u\nreinforcement=%u\n",
         config.candidates, config.results, config.recency, config.reinforcement);
     return 0;
@@ -250,7 +290,7 @@ static int kc_run(int argc, char **argv)
     int revise = argc == 5 && strcmp(argv[1], "revise") == 0;
     int forget = argc == 4 && strcmp(argv[1], "forget") == 0;
     size_t offset = 0, limit = SIZE_MAX;
-    int config = (argc == 3 || argc == 5 || argc == 7) && strcmp(argv[1], "config") == 0;
+    int config = argc >= 3 && argc % 2 == 1 && strcmp(argv[1], "config") == 0;
     int status;
 
     if (argc == 1 || (argc == 2 && (strcmp(argv[1], "-h") == 0 ||
@@ -264,6 +304,11 @@ static int kc_run(int argc, char **argv)
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "init") == 0) return kc_print_workflow();
+    if (config && argc == 3 && (strcmp(argv[2], "-h") == 0 ||
+            strcmp(argv[2], "--help") == 0)) {
+        kc_config_help();
+        return EXIT_SUCCESS;
+    }
     if ((!mcp && !learn && !search && !config && !get && !list &&
             !revise && !forget) || (list && argc == 5 &&
             (!kc_page_number(argv[3], &offset) ||
