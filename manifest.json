@@ -1,0 +1,24 @@
+{
+    "name": "funes",
+    "version": "0.0.0",
+    "description": "Portable associative memory for agents",
+    "author": "KaisarCode",
+    "license": null,
+    "website": "https://kaisarcode.com",
+    "repository": "https://gitlab.com/kaisarcode/funes.c",
+    "level": 1,
+    "dependencies": {
+        "embdex": {
+            "repository": "https://gitlab.com/kaisarcode/embdex.c.git",
+            "ref": "8df20eb8567d8e466cf69ee7fabf71946eeaa420",
+            "path": "lib/kaisarcode/embdex.c",
+            "version": "1.0.0"
+        },
+        "libemb": {
+            "repository": "https://gitlab.com/kaisarcode/libemb.c.git",
+            "ref": "739bae64fc985e262161ae7291e99309304217ba",
+            "path": "lib/kaisarcode/libemb.c",
+            "version": "1.0.2"
+        }
+    }
+}
