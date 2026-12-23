@@ -7,7 +7,7 @@
  * License: https://www.gnu.org/licenses/lgpl-3.0.html
  */
 
-#include "libfunes.h"
+#include "surface.h"
 #include "libemb.h"
 #include "libembdex.h"
 #include "libhnsw.h"
@@ -21,6 +21,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 #define KC_MEMORIES "funes/memory"
 #define KC_ID_SIZE 17
 #define KC_DEFAULT_RESULTS 6
@@ -31,6 +39,8 @@
 #define KC_DEFAULT_RECENCY 50
 #define KC_DEFAULT_REINFORCEMENT 15
 #define KC_BOOST_SCALE 1000
+#define KC_ACTIVATION_DECAY 0.85
+#define KC_CONTEXT_MARGIN 0.025
 
 struct kc_funes {
     kc_embdex_db_t *db;
@@ -56,6 +66,7 @@ typedef struct {
 typedef struct {
     char id[KC_ID_SIZE];
     char via[KC_ID_SIZE];
+    char root[KC_ID_SIZE];
     char *text;
     double rank;
     double score;
@@ -71,6 +82,45 @@ typedef struct {
     size_t capacity;
     int status;
 } kc_search_t;
+
+typedef struct {
+    char id[KC_ID_SIZE];
+    char root[KC_ID_SIZE];
+    char via[KC_ID_SIZE];
+    double score;
+} kc_activation_t;
+
+typedef struct {
+    kc_activation_t *items;
+    size_t count;
+    size_t capacity;
+    size_t limit;
+} kc_frontier_t;
+
+typedef struct {
+    char from[KC_ID_SIZE];
+    char to[KC_ID_SIZE];
+} kc_change_t;
+
+typedef struct {
+    kc_change_t *items;
+    size_t count;
+    size_t capacity;
+} kc_changes_t;
+
+typedef struct {
+    float *data;
+    size_t dimension;
+    int status;
+} kc_coordinates_t;
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    int fd;
+#endif
+} kc_lock_t;
 
 /**
  * Accept bounded nonblank UTF-8 with no overlong or surrogate sequences.
@@ -487,7 +537,7 @@ static int kc_edge_rank(const void *lhs, const void *rhs)
  * @param floor Minimum direct similarity for this interaction.
  * @return Funes status.
  */
-static int kc_expand(kc_search_t *search, double floor)
+static int kc_expand_learn(kc_search_t *search, double floor)
 {
     kc_node_t node;
     char origin[KC_ID_SIZE];
@@ -526,6 +576,308 @@ static int kc_expand(kc_search_t *search, double floor)
 }
 
 /**
+ * Compare activation by strength and stable path identity.
+ * @param a First candidate.
+ * @param b Second candidate.
+ * @return Nonzero when a is preferred.
+ */
+static int kc_activation_better(const kc_activation_t *a, const kc_activation_t *b)
+{
+    int cmp;
+
+    if (a->score != b->score) return a->score > b->score;
+    cmp = strcmp(a->id, b->id);
+    if (cmp != 0) return cmp < 0;
+    cmp = strcmp(a->root, b->root);
+    if (cmp != 0) return cmp < 0;
+    return strcmp(a->via, b->via) < 0;
+}
+
+/**
+ * Retain the strongest path per target within a bounded frontier.
+ * @param frontier Owned candidate buffer.
+ * @param item Incoming activation.
+ * @return Funes status.
+ */
+static int kc_frontier_add(kc_frontier_t *frontier, const kc_activation_t *item)
+{
+    size_t weakest = 0;
+
+    for (size_t i = 0; i < frontier->count; i++) {
+        kc_activation_t *prior = &frontier->items[i];
+
+        if (strcmp(prior->id, item->id) == 0) {
+            if (kc_activation_better(item, prior)) *prior = *item;
+            return 0;
+        }
+        if (kc_activation_better(&frontier->items[weakest], prior)) weakest = i;
+    }
+    if (frontier->count == frontier->limit) {
+        if (frontier->count && kc_activation_better(item, &frontier->items[weakest]))
+            frontier->items[weakest] = *item;
+        return 0;
+    }
+    if (frontier->count == frontier->capacity) {
+        kc_activation_t *items = kc_grow(frontier->items, &frontier->capacity,
+            sizeof(*items));
+
+        if (items == NULL) return KC_FUNES_ENOMEM;
+        frontier->items = items;
+    }
+    frontier->items[frontier->count++] = *item;
+    return 0;
+}
+
+/**
+ * Determine whether a node is already a direct result.
+ * @param search Direct hit collection.
+ * @param id Destination key.
+ * @return Nonzero for direct candidates.
+ */
+static int kc_direct(const kc_search_t *search, const char *id)
+{
+    for (size_t i = 0; i < search->count; i++)
+        if (strcmp(search->items[i].id, id) == 0) return 1;
+    return 0;
+}
+
+/**
+ * Expand one activation across a bounded set of edges.
+ * @param search Current direct candidates.
+ * @param origin Activated node and path.
+ * @param frontier Destination candidate set.
+ * @param floor Minimum propagated activation.
+ * @param indirect_only Exclude direct results at the final level.
+ * @return Funes status.
+ */
+static int kc_propagate(const kc_search_t *search, const kc_activation_t *origin,
+    kc_frontier_t *frontier, double floor, int indirect_only)
+{
+    kc_node_t node;
+    int status = kc_node_read(search->memory, origin->id, &node, 1);
+
+    if (status != 0) return status < 0 ? status : KC_FUNES_EFORMAT;
+    if (node.count > 1) qsort(node.edges, node.count, sizeof(*node.edges), kc_edge_rank);
+    for (size_t i = 0; i < node.count && i < search->memory->config.candidates; i++) {
+        const kc_edge_t *edge = &node.edges[i];
+        kc_activation_t item = {0};
+        double weight = edge->weight;
+
+        if (strcmp(edge->id, origin->id) == 0 ||
+            strcmp(edge->id, origin->root) == 0 ||
+            (indirect_only && kc_direct(search, edge->id))) continue;
+        item.score = origin->score * KC_ACTIVATION_DECAY *
+            (0.5 + 0.5 * weight / (1.0 + weight));
+        if (item.score < floor) continue;
+        memcpy(item.id, edge->id, KC_ID_SIZE);
+        memcpy(item.root, origin->root, KC_ID_SIZE);
+        memcpy(item.via, origin->id, KC_ID_SIZE);
+        status = kc_frontier_add(frontier, &item);
+        if (status != 0) break;
+    }
+    free(node.edges);
+    return status;
+}
+
+/**
+ * Find indirect candidates from all direct seeds and at most two edges.
+ * @param search Direct hits extended by the strongest indirect candidates.
+ * @param floor Direct similarity floor.
+ * @return Funes status.
+ */
+static int kc_expand_search(kc_search_t *search, double floor)
+{
+    kc_frontier_t first = {.limit = search->memory->config.candidates};
+    kc_frontier_t final = {.limit = first.limit};
+    int status = 0;
+
+    for (size_t i = 0; i < search->count && status == 0; i++) {
+        kc_hit_t *hit = &search->items[i];
+        kc_activation_t seed = {0};
+
+        memcpy(seed.id, hit->id, KC_ID_SIZE);
+        memcpy(seed.root, hit->id, KC_ID_SIZE);
+        seed.score = strcmp(hit->id, search->id) == 0 ? 1.0 :
+            fmin(1.0, fmax(0.0, hit->score));
+        status = kc_propagate(search, &seed, &first, floor / 2.0, 0);
+    }
+    for (size_t i = 0; i < first.count && status == 0; i++) {
+        kc_activation_t *item = &first.items[i];
+
+        if (!kc_direct(search, item->id)) status = kc_frontier_add(&final, item);
+        if (status == 0) status = kc_propagate(search, item, &final, floor / 2.0, 1);
+    }
+    for (size_t i = 0; i < final.count && status == 0; i++) {
+        kc_activation_t *item = &final.items[i];
+        size_t old = search->count;
+
+        if (kc_embdex_db_get(search->memory->db, KC_MEMORIES, item->id,
+                kc_hit_one, search) != 0) status = KC_FUNES_ESTORE;
+        else if (search->status != 0) status = search->status;
+        else if (search->count == old) status = KC_FUNES_EFORMAT;
+        else {
+            kc_hit_t *hit = &search->items[old];
+
+            hit->rank = item->score;
+            memcpy(hit->via, item->via, KC_ID_SIZE);
+            if (strcmp(item->root, item->via) != 0)
+                memcpy(hit->root, item->root, KC_ID_SIZE);
+        }
+    }
+    free(first.items);
+    free(final.items);
+    return status;
+}
+
+/**
+ * Collect a unique directed edge update for the current interaction.
+ * @param changes Pending changes.
+ * @param from Origin ID.
+ * @param to Destination ID.
+ * @return Funes status.
+ */
+static int kc_change_add(kc_changes_t *changes, const char *from, const char *to)
+{
+    for (size_t i = 0; i < changes->count; i++)
+        if (strcmp(changes->items[i].from, from) == 0 &&
+            strcmp(changes->items[i].to, to) == 0) return 0;
+    if (changes->count == changes->capacity) {
+        kc_change_t *items = kc_grow(changes->items, &changes->capacity, sizeof(*items));
+
+        if (items == NULL) return KC_FUNES_ENOMEM;
+        changes->items = items;
+    }
+    memcpy(changes->items[changes->count].from, from, KC_ID_SIZE);
+    memcpy(changes->items[changes->count].to, to, KC_ID_SIZE);
+    changes->count++;
+    return 0;
+}
+
+/**
+ * Copy a borrowed stored embedding for pairwise comparison.
+ * @param entry Stored record.
+ * @param score Unused backend score.
+ * @param userdata Coordinates to populate.
+ * @return One to stop the lookup.
+ */
+static int kc_coordinates(const kc_embdex_entry_t *entry, double score, void *userdata)
+{
+    kc_coordinates_t *coords = userdata;
+
+    (void)score;
+    if (entry->vector == NULL || entry->dimension == 0 ||
+        entry->dimension > SIZE_MAX / sizeof(float)) {
+        coords->status = KC_FUNES_EFORMAT;
+        return 1;
+    }
+    coords->data = malloc(entry->dimension * sizeof(float));
+    if (coords->data == NULL) coords->status = KC_FUNES_ENOMEM;
+    else {
+        coords->dimension = entry->dimension;
+        memcpy(coords->data, entry->vector, entry->dimension * sizeof(float));
+    }
+    return 1;
+}
+
+/**
+ * Compare two stored embeddings without embedding their text again.
+ * @param a First vector.
+ * @param b Second vector.
+ * @return Cosine similarity, or minus one for invalid coordinates.
+ */
+static double kc_similarity(const kc_coordinates_t *a, const kc_coordinates_t *b)
+{
+    double dot = 0.0, aa = 0.0, bb = 0.0;
+
+    if (a->dimension != b->dimension) return -1.0;
+    for (size_t i = 0; i < a->dimension; i++) {
+        double x = a->data[i], y = b->data[i];
+
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    if (aa <= 0.0 || bb <= 0.0) return -1.0;
+    return dot / (sqrt(aa) * sqrt(bb));
+}
+
+/**
+ * Freeze path reinforcement and credible shared-cue associations.
+ * @param search Ranked candidates before state changes.
+ * @param results Number of returned records.
+ * @param changes Receives unique directed updates.
+ * @return Funes status.
+ */
+static int kc_search_changes(const kc_search_t *search, size_t results, kc_changes_t *changes)
+{
+    double peak = KC_SEARCH_FLOOR, cutoff;
+    kc_coordinates_t *vectors;
+    int status = 0;
+
+    if (results == 0) return 0;
+    if (results > SIZE_MAX / sizeof(*vectors)) return KC_FUNES_ENOMEM;
+    vectors = calloc(results, sizeof(*vectors));
+    if (vectors == NULL) return KC_FUNES_ENOMEM;
+    for (size_t i = 0; i < search->count; i++) {
+        const kc_hit_t *hit = &search->items[i];
+        double score = strcmp(hit->id, search->id) == 0 ? 1.0 : hit->score;
+
+        if (*hit->via == 0 && score > peak) peak = score;
+    }
+    cutoff = KC_SEARCH_FLOOR + fmax(KC_CONTEXT_MARGIN, (peak - KC_SEARCH_FLOOR) / 3.0);
+    for (size_t i = 0; i < results && status == 0; i++) {
+        const kc_hit_t *hit = &search->items[i];
+        double score = strcmp(hit->id, search->id) == 0 ? 1.0 : hit->score;
+
+        if (*hit->via != 0) {
+            status = kc_change_add(changes, hit->via, hit->id);
+            if (status == 0 && *hit->root != 0)
+                status = kc_change_add(changes, hit->root, hit->via);
+        } else if (score >= cutoff) {
+            if (kc_embdex_db_get(search->memory->db, KC_MEMORIES, hit->id,
+                    kc_coordinates, &vectors[i]) != 0) status = KC_FUNES_ESTORE;
+            else if (vectors[i].status != 0) status = vectors[i].status;
+            else if (vectors[i].data == NULL) status = KC_FUNES_EFORMAT;
+        }
+    }
+    for (size_t i = 0; i < results && status == 0; i++) {
+        if (vectors[i].data == NULL) continue;
+        for (size_t j = i + 1; j < results && status == 0; j++) {
+            if (vectors[j].data == NULL ||
+                !(kc_similarity(&vectors[i], &vectors[j]) >= KC_TEXT_FLOOR)) continue;
+            status = kc_change_add(changes, search->items[i].id, search->items[j].id);
+            if (status == 0)
+                status = kc_change_add(changes, search->items[j].id, search->items[i].id);
+        }
+    }
+    for (size_t i = 0; i < results; i++) free(vectors[i].data);
+    free(vectors);
+    return status;
+}
+
+/**
+ * Apply each frozen directed change once, preserving current node counters.
+ * @param memory Open memory.
+ * @param changes Pending edge updates.
+ * @return Funes status.
+ */
+static int kc_apply_changes(kc_funes_t *memory, const kc_changes_t *changes)
+{
+    for (size_t i = 0; i < changes->count; i++) {
+        const kc_change_t *change = &changes->items[i];
+        kc_node_t node;
+        int status = kc_node_read(memory, change->from, &node, 1);
+
+        if (status != 0) return status < 0 ? status : KC_FUNES_EFORMAT;
+        status = kc_link(&node, change->to);
+        if (status == 0) status = kc_node_write(memory, change->from, &node);
+        free(node.edges);
+        if (status != 0) return status;
+    }
+    return 0;
+}
+
+/**
  * Release one memory handle.
  * @param memory Handle to close, or NULL.
  * @return void
@@ -539,6 +891,155 @@ void kc_funes_close(kc_funes_t *memory)
 }
 
 /**
+ * Acquire a stable per-path OS lock before reading a native database.
+ * The lock file is never removed: snapshot compaction may replace the database,
+ * and removing a lock file could separate waiters onto different inodes.
+ * @param path Database filename.
+ * @param lock Receives the owned lock on success.
+ * @param absent Receives nonzero if a parent directory is missing.
+ * @return Funes status.
+ */
+static int kc_lock_acquire(const char *path, kc_lock_t *lock, int *absent)
+{
+    *absent = 0;
+#ifdef __EMSCRIPTEN__
+    (void)path;
+    lock->fd = -1;
+    return 0;
+#else
+    size_t length = strlen(path);
+    char *name;
+    int status = KC_FUNES_ESTORE;
+
+    if (length > SIZE_MAX - sizeof(".lock")) return KC_FUNES_ENOMEM;
+    name = malloc(length + sizeof(".lock"));
+    if (name == NULL) return KC_FUNES_ENOMEM;
+    memcpy(name, path, length);
+    memcpy(name + length, ".lock", sizeof(".lock"));
+#ifdef _WIN32
+    OVERLAPPED offset = {0};
+
+    lock->handle = CreateFileA(name, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (lock->handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+
+        *absent = error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND;
+    } else if (LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) {
+        status = 0;
+    } else CloseHandle(lock->handle);
+#else
+    int flags = O_RDWR | O_CREAT;
+
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    lock->fd = open(name, flags, 0600);
+    if (lock->fd < 0) *absent = errno == ENOENT;
+    else {
+        int result;
+
+#ifndef O_CLOEXEC
+        if (fcntl(lock->fd, F_SETFD, FD_CLOEXEC) < 0) {
+            close(lock->fd);
+            free(name);
+            return KC_FUNES_ESTORE;
+        }
+#endif
+        do {
+            result = flock(lock->fd, LOCK_EX);
+        } while (result < 0 && errno == EINTR);
+        if (result == 0) status = 0;
+        else close(lock->fd);
+    }
+#endif
+    free(name);
+    return status;
+#endif
+}
+
+/**
+ * Release an acquired lock without removing the stable lock file.
+ * @param lock Owned operation lock.
+ * @return void
+ */
+static void kc_lock_release(kc_lock_t *lock)
+{
+#ifdef __EMSCRIPTEN__
+    (void)lock;
+#elif defined(_WIN32)
+    OVERLAPPED offset = {0};
+
+    UnlockFileEx(lock->handle, 0, 1, 0, &offset);
+    CloseHandle(lock->handle);
+#else
+    close(lock->fd);
+#endif
+}
+
+/**
+ * Reload the current committed database and settings under the operation lock.
+ * @param memory Existing handle.
+ * @return Funes status.
+ */
+static int kc_load(kc_funes_t *memory)
+{
+    kc_funes_t next = {.path = memory->path};
+    size_t collections;
+    int status = KC_FUNES_ESTORE;
+
+    if (kc_embdex_db_open_file(&next.db, next.path) != 0) goto done;
+    collections = kc_embdex_db_collection_count(next.db);
+    if (collections == 0) {
+        FILE *existing = fopen(next.path, "rb");
+
+        if (existing != NULL) {
+            fclose(existing);
+            status = KC_FUNES_EFORMAT;
+            goto done;
+        }
+        if (errno != ENOENT) goto done;
+    } else {
+        const char *name = kc_embdex_db_collection_name(next.db, 0);
+
+        if (collections != 1 || name == NULL || strcmp(name, KC_MEMORIES) != 0) {
+            status = KC_FUNES_EFORMAT;
+            goto done;
+        }
+    }
+    status = kc_limits_read(&next);
+    if (status == 0) {
+        kc_embdex_db_close(memory->db);
+        memory->db = next.db;
+        memory->config = next.config;
+        next.db = NULL;
+    }
+done:
+    kc_embdex_db_close(next.db);
+    return status;
+}
+
+/**
+ * Serialize the complete read-modify-save operation, even on old handles.
+ * @param memory Existing handle.
+ * @param lock Receives an operation lock on success.
+ * @return Funes status.
+ */
+static int kc_begin(kc_funes_t *memory, kc_lock_t *lock)
+{
+    int absent, status;
+
+    if (memory == NULL || memory->invalid) return KC_FUNES_EINVAL;
+    status = kc_lock_acquire(memory->path, lock, &absent);
+    if (status == 0) {
+        status = kc_load(memory);
+        if (status != 0) kc_lock_release(lock);
+    }
+    if (status != 0) memory->invalid = 1;
+    return status;
+}
+
+/**
  * Open one file as a memory using the local embedding space.
  * @param out Receives an owned handle.
  * @param path Local file.
@@ -547,8 +1048,8 @@ void kc_funes_close(kc_funes_t *memory)
 int kc_funes_open(kc_funes_t **out, const char *path)
 {
     kc_funes_t *memory;
-    size_t collections;
-    int status = KC_FUNES_ESTORE;
+    kc_lock_t lock;
+    int absent, status;
 
     if (out == NULL) return KC_FUNES_EINVAL;
     *out = NULL;
@@ -561,31 +1062,16 @@ int kc_funes_open(kc_funes_t **out, const char *path)
         goto fail;
     }
     strcpy(memory->path, path);
-    if (kc_embdex_db_open_file(&memory->db, path) != 0) goto fail;
-    collections = kc_embdex_db_collection_count(memory->db);
-    if (collections == 0) {
-        FILE *existing = fopen(path, "rb");
-
-        if (existing != NULL) {
-            fclose(existing);
-            status = KC_FUNES_EFORMAT;
-            goto fail;
-        }
-        if (errno != ENOENT) goto fail;
+    status = kc_lock_acquire(path, &lock, &absent);
+    if (status == 0) {
+        status = kc_load(memory);
+        kc_lock_release(&lock);
+    } else if (absent) {
+        status = kc_load(memory);
     }
-    if (collections != 0) {
-        const char *name = kc_embdex_db_collection_name(memory->db, 0);
-
-        if (collections != 1 || name == NULL || strcmp(name, KC_MEMORIES) != 0) {
-            status = KC_FUNES_EFORMAT;
-            goto fail;
-        }
-    }
-    status = kc_limits_read(memory);
     if (status != 0) goto fail;
     *out = memory;
-    return KC_FUNES_OK;
-
+    return 0;
 fail:
     kc_funes_close(memory);
     return status;
@@ -628,10 +1114,16 @@ static int kc_space(kc_funes_t *memory, size_t dimension, int create)
  */
 int kc_funes_get_config(kc_funes_t *memory, kc_funes_config_t *config)
 {
-    if (memory == NULL || memory->invalid || config == NULL)
-        return KC_FUNES_EINVAL;
-    *config = memory->config;
-    return 0;
+    kc_lock_t lock;
+    int status;
+
+    if (config == NULL) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        *config = memory->config;
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 /**
@@ -640,7 +1132,7 @@ int kc_funes_get_config(kc_funes_t *memory, kc_funes_config_t *config)
  * @param config Settings to save.
  * @return Funes status.
  */
-int kc_funes_set_config(kc_funes_t *memory, const kc_funes_config_t *config)
+static int kc_set_config(kc_funes_t *memory, const kc_funes_config_t *config)
 {
     char json[128];
     size_t dimension;
@@ -668,6 +1160,54 @@ int kc_funes_set_config(kc_funes_t *memory, const kc_funes_config_t *config)
     }
     memory->config = *config;
     return 0;
+}
+
+/**
+ * Replace all settings as one serialized operation.
+ * @param memory Open memory.
+ * @param config Complete desired settings.
+ * @return Funes status.
+ */
+int kc_funes_set_config(kc_funes_t *memory, const kc_funes_config_t *config)
+{
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_config_valid(config)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_set_config(memory, config);
+        kc_lock_release(&lock);
+    }
+    return status;
+}
+
+/**
+ * Apply only CLI-specified fields to the latest settings atomically.
+ * @param memory Open memory.
+ * @param config Requested field values.
+ * @param mask Bit mask in candidates, results, recency, reinforcement order.
+ * @return Funes status.
+ */
+int kc_funes_patch_config(kc_funes_t *memory, const kc_funes_config_t *config,
+    unsigned int mask)
+{
+    kc_lock_t lock;
+    kc_funes_config_t updated;
+    int status;
+
+    if (config == NULL || mask == 0 || (mask & ~15U) != 0) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        updated = memory->config;
+        if (mask & 1U) updated.candidates = config->candidates;
+        if (mask & 2U) updated.results = config->results;
+        if (mask & 4U) updated.recency = config->recency;
+        if (mask & 8U) updated.reinforcement = config->reinforcement;
+        status = kc_set_config(memory, &updated);
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 /**
@@ -767,7 +1307,7 @@ static int kc_update_hit(kc_search_t *search, const kc_hit_t *hit,
         status = kc_link(current, hit->id);
         if (status == 0) status = kc_link(&prior, search->id);
     }
-    if (status == 0 && *hit->via != 0) {
+    if (learn && status == 0 && *hit->via != 0) {
         if (learn && strcmp(hit->via, search->id) == 0) {
             status = kc_link(current, hit->id);
         } else {
@@ -824,6 +1364,7 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
     char id[KC_ID_SIZE];
     kc_search_t search = {.memory = memory, .input = text, .id = id};
     kc_node_t current = {0};
+    kc_changes_t changes = {0};
     float *vector = NULL;
     double floor = learn ? KC_TEXT_FLOOR : KC_SEARCH_FLOOR;
     size_t dimension = 0, results = 0;
@@ -870,12 +1411,19 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
     fresh = status == 1;
     if (search.count > 1)
         qsort(search.items, search.count, sizeof(*search.items), kc_rank);
-    status = kc_expand(&search, floor);
+    if (learn) status = kc_expand_learn(&search, floor);
+    else {
+        kc_recency(&search, floor);
+        status = kc_expand_search(&search, floor);
+    }
     if (status != 0) goto done;
-    if (!learn) kc_recency(&search, floor);
     if (search.count > 1)
         qsort(search.items, search.count, sizeof(*search.items), kc_rank);
     results = learn || search.count < memory->config.results ? search.count : memory->config.results;
+    if (!learn) {
+        status = kc_search_changes(&search, results, &changes);
+        if (status != 0) goto done;
+    }
     status = kc_space(memory, dimension, 1);
     if (status != 0) goto invalidate;
     if (learn && fresh) {
@@ -887,6 +1435,10 @@ static int kc_interact(kc_funes_t *memory, const char *text, int learn,
     if (learn && current.times < UINT_MAX) current.times++;
     for (size_t i = 0; i < results; i++) {
         status = kc_update_hit(&search, &search.items[i], &current, learn);
+        if (status != 0) goto invalidate;
+    }
+    if (!learn) {
+        status = kc_apply_changes(memory, &changes);
         if (status != 0) goto invalidate;
     }
     status = learn ? kc_node_write(memory, id, &current) :
@@ -905,6 +1457,7 @@ done:
     for (size_t i = 0; i < search.count; i++) free(search.items[i].text);
     free(search.items);
     free(current.edges);
+    free(changes.items);
     kc_emb_free(vector);
     return status;
 }
@@ -917,7 +1470,16 @@ done:
  */
 int kc_funes_learn(kc_funes_t *memory, const char *text)
 {
-    return kc_interact(memory, text, 1, NULL, NULL);
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_interact(memory, text, 1, NULL, NULL);
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 /**
@@ -931,7 +1493,16 @@ int kc_funes_learn(kc_funes_t *memory, const char *text)
 int kc_funes_search(kc_funes_t *memory, const char *text,
     kc_funes_visit_fn visit, void *userdata)
 {
-    return kc_interact(memory, text, 0, visit, userdata);
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_interact(memory, text, 0, visit, userdata);
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 typedef struct {
@@ -1004,7 +1575,7 @@ static int kc_lookup(kc_funes_t *memory, const char *id, kc_lookup_t *lookup)
  * @param userdata Visitor state.
  * @return Funes status.
  */
-int kc_funes_get(kc_funes_t *memory, const char *text,
+static int kc_get(kc_funes_t *memory, const char *text,
     kc_funes_visit_fn visit, void *userdata)
 {
     kc_lookup_t lookup = {.expected = text, .visit = visit, .userdata = userdata};
@@ -1054,7 +1625,7 @@ static int kc_list_record(const kc_embdex_record_t *record, void *userdata)
  * @param userdata Visitor state.
  * @return Funes status.
  */
-int kc_funes_list(kc_funes_t *memory, size_t offset, size_t limit,
+static int kc_list(kc_funes_t *memory, size_t offset, size_t limit,
     kc_funes_visit_fn visit, void *userdata)
 {
     kc_listing_t list = {{.visit = visit, .userdata = userdata},
@@ -1069,6 +1640,53 @@ int kc_funes_list(kc_funes_t *memory, size_t offset, size_t limit,
     if (kc_embdex_db_records(memory->db, KC_MEMORIES, NULL, 0, SIZE_MAX,
             kc_list_record, &list, &total) != 0) return KC_FUNES_ESTORE;
     return list.lookup.status;
+}
+
+/**
+ * Read an exact record from the current committed snapshot.
+ * @param memory Open memory.
+ * @param text Complete stored text.
+ * @param visit Optional result visitor.
+ * @param userdata Visitor state.
+ * @return Funes status.
+ */
+int kc_funes_get(kc_funes_t *memory, const char *text,
+    kc_funes_visit_fn visit, void *userdata)
+{
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_get(memory, text, visit, userdata);
+        kc_lock_release(&lock);
+    }
+    return status;
+}
+
+/**
+ * Visit a page within a consistent committed snapshot.
+ * @param memory Open memory.
+ * @param offset Number of memories to skip.
+ * @param limit Maximum memories to visit.
+ * @param visit Result visitor.
+ * @param userdata Visitor state.
+ * @return Funes status.
+ */
+int kc_funes_list(kc_funes_t *memory, size_t offset, size_t limit,
+    kc_funes_visit_fn visit, void *userdata)
+{
+    kc_lock_t lock;
+    int status;
+
+    if (visit == NULL || limit == 0) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_list(memory, offset, limit, visit, userdata);
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 /**
@@ -1191,7 +1809,7 @@ static int kc_edit(kc_funes_t *memory, const char *text,
 
     if (replacement != NULL && !kc_text_valid(replacement))
         return KC_FUNES_EINVAL;
-    status = kc_funes_get(memory, text, NULL, NULL);
+    status = kc_get(memory, text, NULL, NULL);
     if (status != 0) return status;
     kc_id(text, id);
     status = kc_node_read(memory, id, &current, 0);
@@ -1199,7 +1817,7 @@ static int kc_edit(kc_funes_t *memory, const char *text,
     if (replacement != NULL) {
         if (strcmp(text, replacement) == 0) return 0;
         kc_id(replacement, next);
-        status = kc_funes_get(memory, replacement, NULL, NULL);
+        status = kc_get(memory, replacement, NULL, NULL);
         if (status != KC_FUNES_NOT_FOUND)
             return status == 0 ? KC_FUNES_EXISTS : status;
         status = kc_vector(replacement, &vector, &dimension);
@@ -1233,8 +1851,16 @@ done:
 int kc_funes_revise(kc_funes_t *memory, const char *text,
     const char *replacement)
 {
-    if (replacement == NULL) return KC_FUNES_EINVAL;
-    return kc_edit(memory, text, replacement);
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_text_valid(text) || !kc_text_valid(replacement)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_edit(memory, text, replacement);
+        kc_lock_release(&lock);
+    }
+    return status;
 }
 
 /**
@@ -1245,5 +1871,14 @@ int kc_funes_revise(kc_funes_t *memory, const char *text,
  */
 int kc_funes_forget(kc_funes_t *memory, const char *text)
 {
-    return kc_edit(memory, text, NULL);
+    kc_lock_t lock;
+    int status;
+
+    if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
+    status = kc_begin(memory, &lock);
+    if (status == 0) {
+        status = kc_edit(memory, text, NULL);
+        kc_lock_release(&lock);
+    }
+    return status;
 }

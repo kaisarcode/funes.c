@@ -63,7 +63,8 @@ const char *kc_funes_version(void);
 
 /**
  * Open a file as one associative memory.
- * Serialize writers for the same file and close before copying.
+ * Native operations reload and lock the current file automatically.
+ * Use distinct handles for concurrent calls. Close before copying.
  * @param out Receives the owned handle.
  * @param path Local memory filename.
  * @return Funes status.
@@ -82,10 +83,11 @@ int kc_funes_learn(kc_funes_t *memory, const char *text);
 /**
  * Find related memories and persist use without learning the query text.
  * Even a miss persists a search count. A write failure invalidates the handle.
+ * Do not close the handle from inside a visitor.
  * @param memory Open memory handle.
  * @param text Nonempty UTF-8 query.
  * @param visit Receives matching text after the save, or NULL.
- * @param userdata Caller state. Do not reenter or close from a callback.
+ * @param userdata Caller state. Do not access the same file from a callback.
  * @return Funes status.
  */
 int kc_funes_search(kc_funes_t *memory, const char *text,
@@ -93,10 +95,11 @@ int kc_funes_search(kc_funes_t *memory, const char *text,
 
 /**
  * Read one exact memory without updating its reinforcement.
+ * Do not close the handle from inside a visitor.
  * @param memory Open memory.
  * @param text Complete text of the requested memory.
  * @param visit Receives the matching text, or NULL for an existence check.
- * @param userdata Visitor state. Do not reenter or close in a callback.
+ * @param userdata Visitor state. Do not access the same file from a callback.
  * @return Funes status, or KC_FUNES_NOT_FOUND.
  */
 int kc_funes_get(kc_funes_t *memory, const char *text,
@@ -105,11 +108,12 @@ int kc_funes_get(kc_funes_t *memory, const char *text,
 /**
  * Visit a page of existing memories without searching or reinforcing them.
  * Order is deterministic for an unchanged file.
+ * Do not close the handle from inside a visitor.
  * @param memory Open memory.
  * @param offset Number of memories to skip.
  * @param limit Maximum memories to visit. Pass SIZE_MAX for all remaining.
  * @param visit Receives borrowed text during each callback.
- * @param userdata Visitor state. Do not reenter or close in a callback.
+ * @param userdata Visitor state. Do not access the same file from a callback.
  * @return Funes status.
  */
 int kc_funes_list(kc_funes_t *memory, size_t offset, size_t limit,

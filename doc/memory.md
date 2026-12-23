@@ -20,12 +20,20 @@ illustrates.
 
 In Funes, a query acts as a cue: the first pass finds text with similar
 embeddings. Learning can connect the newly learned text with sufficiently
-similar entries in both directions. When the direct matches leave room
-for more results, Funes checks outgoing links from the best initial
-match, starting with the strongest links. A linked entry need not be
-similar enough to the query to appear as a direct match. This is a single
-step through stored links, not a simulation of activity spreading through
-a neural network.
+similar entries in both directions. All direct matches
+can activate their strongest outgoing links. Activation weakens with
+every edge, and each search explores at most two hops. A linked entry
+need not be similar enough to the query to appear as a direct match.
+The original direct similarity ranking and the indirect activation
+compete for a fixed result budget.
+
+When strongly related direct matches are recalled together, their
+shared cue can create or strengthen an association, even if their
+pairwise similarity was not strong enough to connect them at learning
+time. Weak incidental results do not create associations. This lets
+future retrieval reflect contextual experience, rather than relying
+only on an initial similarity graph. It is a bounded computational
+analogy, not a simulation of biological neurons.
 
 ## Recall changes what is easier to find
 
@@ -33,7 +41,8 @@ a neural network.
 that repeated retrieval improved delayed recall in a vocabulary-learning
 experiment. In Funes, retrieval has a simpler, specified effect: returning
 an entry increments its use count, and reaching it through an association
-strengthens the link used. The file keeps those updates. An exact `get`
+strengthens the edges on the winning path. Shared edges are reinforced
+once per search. The file keeps those updates. An exact `get`
 or `list` does not reinforce anything.
 
 A direct match's use count adds a bounded bonus to its similarity score.
@@ -92,10 +101,25 @@ that a claim is true or still current.
 
 ## Copy and maintain a memory
 
-Close the memory before copying it, and do not run competing writers
-against the same file. Search is a writer because it persists recall
-activity. A successful search records a count even on a miss; it does
-not store the query text.
+A memory file defines the scope of associative recall. Use separate files
+for projects that should not share memories. A shared initial memory may
+be copied to establish independent states that evolve through their own
+learning and recall. Within a file, an association does not establish
+that a recalled entry applies to the current task.
+
+Native operations on the same memory file automatically wait for one
+another, reload the latest committed state, and save before releasing
+the lock. Search is a writer because it persists recall activity.
+A successful search records a count even on a miss; it does not store
+the query text.
+
+A zero-byte sibling `FILE.lock` provides a stable locking target even
+when Embdex replaces the database during compaction. Leave it in place
+while any Funes process may access the memory. It contains no memory
+data and does not need to be copied. Close all handles and stop active
+operations before copying, moving, or replacing the database. Use a
+consistent filename; direct Embdex writers, older Funes builds without
+locking, and external file changes are not covered by this coordination.
 
 Funes stores memories in one collection named `funes/memory`.
 It rejects files with any other collection or with more than one

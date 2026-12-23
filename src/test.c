@@ -12,6 +12,7 @@
 #include "libemb.h"
 #include "libhnsw.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdint.h>
@@ -20,9 +21,14 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <windows.h>
 #define KC_TEST_CLI "funes.exe"
 #define KC_TEST_OUTPUT " > NUL 2>&1"
 #else
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #define KC_TEST_CLI "./funes"
 #define KC_TEST_OUTPUT " > /dev/null 2>&1"
 #endif
@@ -266,6 +272,252 @@ static void kc_fixture_vector(const float *query, size_t dimension,
     for (size_t i = 0; i < dimension; i++)
         output[i] = (float)(query[i] * (score - side * query[0]));
     output[0] += (float)side;
+}
+
+/**
+ * Compute a fixture record key using Funes exact identity.
+ * @param text Original text.
+ * @param id Receives a hexadecimal key.
+ * @return void
+ */
+static void kc_fixture_id(const char *text, char *id)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    snprintf(id, 17, "%016" PRIx64, hash);
+}
+
+/**
+ * Set two deterministic fixture edges without learning from the query.
+ * @param db Fixture store.
+ * @param name Origin text.
+ * @param order Learning order.
+ * @param first First destination.
+ * @param weight First weight.
+ * @param second Optional second destination.
+ * @param other Second weight.
+ * @return Nonzero on success.
+ */
+static int kc_fixture_edges(kc_embdex_db_t *db, const char *name, unsigned int order,
+    const char *first, unsigned int weight, const char *second, unsigned int other)
+{
+    char id[17], a[17], b[17], links[96], json[192];
+
+    kc_fixture_id(name, id);
+    kc_fixture_id(first, a);
+    if (second != NULL) {
+        kc_fixture_id(second, b);
+        snprintf(links, sizeof(links), "%s:%u,%s:%u", a, weight, b, other);
+    } else snprintf(links, sizeof(links), "%s:%u", a, weight);
+    snprintf(json, sizeof(json),
+        "{\"n\":1,\"use\":0,\"links\":\"%s\",\"learned\":%u}", links, order);
+    return kc_embdex_db_meta_set(db, "funes/memory", id, json) == 0;
+}
+
+/**
+ * Check an edge weight through persisted metadata.
+ * @param db Open fixture store.
+ * @param from Origin text.
+ * @param to Destination text.
+ * @param weight Expected weight.
+ * @return Nonzero if the exact edge weight matches.
+ */
+static int kc_fixture_weight(kc_embdex_db_t *db, const char *from, const char *to,
+    unsigned int weight)
+{
+    char id[17], target[17], token[64];
+    const char *value = NULL, *p;
+
+    kc_fixture_id(from, id);
+    kc_fixture_id(to, target);
+    if (kc_embdex_db_meta_get(db, "funes/memory", id, &value) != 0 || value == NULL)
+        return 0;
+    snprintf(token, sizeof(token), "%s:%u", target, weight);
+    p = strstr(value, token);
+    return p != NULL && (p[strlen(token)] == ',' || p[strlen(token)] == '"');
+}
+
+/**
+ * Verify an exact returned-record use count.
+ * @param db Open fixture store.
+ * @param text Memory text.
+ * @param count Expected uses.
+ * @return Nonzero if the use count matches.
+ */
+static int kc_fixture_uses(kc_embdex_db_t *db, const char *text, unsigned int count)
+{
+    char id[17], token[64];
+    const char *value = NULL;
+
+    kc_fixture_id(text, id);
+    snprintf(token, sizeof(token), "\"use\":%u,", count);
+    return kc_embdex_db_meta_get(db, "funes/memory", id, &value) == 0 &&
+        value != NULL && strstr(value, token) != NULL;
+}
+
+typedef struct {
+    const char **names;
+    size_t count;
+    unsigned int mask;
+    size_t returned;
+} kc_activation_probe_t;
+
+/**
+ * Capture each distinct result by its fixture identity.
+ * @param text Returned text.
+ * @param userdata Activation probe.
+ * @return void
+ */
+static void kc_activation_capture(const char *text, void *userdata)
+{
+    kc_activation_probe_t *probe = userdata;
+
+    probe->returned++;
+    for (size_t i = 0; i < probe->count; i++)
+        if (strcmp(text, probe->names[i]) == 0) probe->mask |= 1U << i;
+}
+
+/**
+ * Verify multi-root activation, two hops, ranking and path reinforcement.
+ * @param path Disposable base path.
+ * @return Nonzero if bounded graph recall matches the fixture.
+ */
+static int kc_activation_test(const char *path)
+{
+    const char *names[] = {"root A", "root B", "weak direct",
+        "first A", "first B", "second shared", "third excluded"};
+    const double scores[] = {0.99, 0.91, 0.67, 0.2, 0.2, 0.2, 0.2};
+    const kc_funes_config_t config = {5, 5, 0, 0};
+    kc_activation_probe_t probe = {names, 7, 0, 0};
+    kc_funes_t *memory = NULL;
+    kc_embdex_db_t *db = NULL;
+    const char *cue = "test spreading activation";
+    float *query = NULL, *vector = NULL;
+    size_t dimension = 0;
+    double norm = 0.0;
+    char file[1024];
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.activation", path);
+    if (kc_funes_open(&memory, file) != 0 || kc_funes_set_config(memory, &config) != 0 ||
+        kc_emb_embed(cue, &query, &dimension) != 0 || dimension < 2) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    vector = malloc(dimension * sizeof(*vector));
+    if (vector == NULL) goto done;
+    for (size_t i = 0; i < dimension; i++) norm += (double)query[i] * query[i];
+    norm = sqrt(norm);
+    for (size_t i = 0; i < dimension; i++) query[i] = (float)(query[i] / norm);
+    if (kc_embdex_db_open_file(&db, file) != 0) goto done;
+    for (size_t i = 0; i < 7; i++) {
+        kc_fixture_vector(query, dimension, scores[i], vector);
+        if (!kc_seed(db, names[i], vector, (unsigned int)i + 1)) goto done;
+    }
+    if (!kc_fixture_edges(db, names[0], 1, names[3], 100, NULL, 0) ||
+        !kc_fixture_edges(db, names[1], 2, names[4], 100, NULL, 0) ||
+        !kc_fixture_edges(db, names[3], 4, names[5], 100, names[0], 100) ||
+        !kc_fixture_edges(db, names[4], 5, names[5], 200, NULL, 0) ||
+        !kc_fixture_edges(db, names[5], 6, names[6], 100, NULL, 0) ||
+        kc_embdex_db_save(db, file) != 0) goto done;
+    kc_embdex_db_close(db);
+    db = NULL;
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_search(memory, cue, kc_activation_capture, &probe) != 0 ||
+        probe.returned != 5 || probe.mask != 0x3bU) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    if (kc_embdex_db_open_file(&db, file) != 0) goto done;
+    ok = kc_fixture_weight(db, names[0], names[3], 101) &&
+        kc_fixture_weight(db, names[1], names[4], 101) &&
+        kc_fixture_weight(db, names[3], names[5], 101) &&
+        kc_fixture_weight(db, names[4], names[5], 200) &&
+        kc_fixture_weight(db, names[3], names[0], 100) &&
+        kc_fixture_weight(db, names[5], names[6], 100) &&
+        kc_fixture_uses(db, names[2], 0) && kc_fixture_uses(db, names[5], 1) &&
+        kc_fixture_uses(db, names[6], 0);
+    if (!ok) goto done;
+    kc_embdex_db_close(db);
+    db = NULL;
+    {
+        const kc_funes_config_t limited = {5, 3, 0, 0};
+        const kc_funes_config_t exact = {5, 1, 0, 0};
+
+        probe = (kc_activation_probe_t){names, 7, 0, 0};
+        ok = kc_funes_open(&memory, file) == 0 &&
+            kc_funes_set_config(memory, &limited) == 0 &&
+            kc_funes_search(memory, cue, kc_activation_capture, &probe) == 0 &&
+            probe.returned == 3 && probe.mask == 0x0bU &&
+            kc_funes_set_config(memory, &exact) == 0;
+        if (!ok) goto done;
+        probe = (kc_activation_probe_t){names, 7, 0, 0};
+        ok = kc_funes_search(memory, names[6], kc_activation_capture, &probe) == 0 &&
+            probe.returned == 1 && probe.mask == 0x40U;
+    }
+done:
+    if (!ok) fprintf(stderr, "activation: returned=%zu mask=%x\n",
+        probe.returned, probe.mask);
+    free(vector);
+    kc_emb_free(query);
+    kc_embdex_db_close(db);
+    kc_funes_close(memory);
+    return ok;
+}
+
+/**
+ * Reproduce the contextual recall experiment with actual stored embeddings.
+ * @param path Disposable base path.
+ * @return Nonzero if contextual links exclude the unrelated record.
+ */
+static int kc_context_test(const char *path)
+{
+    const char *names[] = {
+        "El proyecto ficticio Nimbo tiene una ventana de publicaci\xc3\xb3n "
+            "exclusivamente los mi\xc3\xa9rcoles a las 14:37.",
+        "La responsable de autorizar releases del proyecto ficticio Nimbo es Vera Salcedo.",
+        "El entorno de homologaci\xc3\xb3n (staging) del proyecto ficticio Nimbo "
+            "se llama Aguamarina.",
+        "El proyecto ficticio Duna usa el color coral en su interfaz y sus despliegues "
+            "son los lunes."
+    };
+    const char *cue = "Nimbo publicaci\xc3\xb3n responsable de releases entorno "
+        "homologaci\xc3\xb3n";
+    kc_activation_probe_t probe = {names, 4, 0, 0};
+    kc_funes_t *memory = NULL;
+    kc_embdex_db_t *db = NULL;
+    char file[1024], id[17];
+    const char *meta = NULL;
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.context", path);
+    if (kc_funes_open(&memory, file) != 0) goto done;
+    for (size_t i = 0; i < 4; i++)
+        if (kc_funes_learn(memory, names[i]) != 0) goto done;
+    if (kc_funes_search(memory, "Nimbo", kc_activation_capture, &probe) != 0 ||
+        probe.mask != 0x5U) goto done;
+    probe = (kc_activation_probe_t){names, 4, 0, 0};
+    if (kc_funes_search(memory, cue, kc_activation_capture, &probe) != 0 ||
+        (probe.mask & 0x7U) != 0x7U) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    if (kc_embdex_db_open_file(&db, file) != 0) goto done;
+    kc_fixture_id(names[3], id);
+    if (kc_embdex_db_meta_get(db, "funes/memory", id, &meta) != 0 || meta == NULL ||
+        strstr(meta, "\"links\":\"\"") == NULL ||
+        !kc_fixture_weight(db, names[0], names[1], 1) ||
+        !kc_fixture_weight(db, names[1], names[0], 1)) goto done;
+    kc_embdex_db_close(db);
+    db = NULL;
+    probe = (kc_activation_probe_t){names, 4, 0, 0};
+    ok = kc_funes_open(&memory, file) == 0 &&
+        kc_funes_search(memory, "Nimbo", kc_activation_capture, &probe) == 0 &&
+        probe.returned == 3 && probe.mask == 0x7U;
+done:
+    if (!ok) fprintf(stderr, "context: returned=%zu mask=%x\n", probe.returned, probe.mask);
+    kc_embdex_db_close(db);
+    kc_funes_close(memory);
+    return ok;
 }
 
 /**
@@ -825,6 +1077,185 @@ static int kc_crud_surface(const char *path)
     return system(cmd) > 0;
 }
 
+#ifdef _WIN32
+typedef HANDLE kc_child_t;
+#else
+typedef pid_t kc_child_t;
+#endif
+
+/**
+ * Start a CLI operation without waiting for other processes.
+ * @param path Fixture database.
+ * @param command CLI operation.
+ * @param text First argument.
+ * @param extra Optional second argument.
+ * @param child Receives the child process.
+ * @return Nonzero on success.
+ */
+static int kc_child_start(const char *path, const char *command, const char *text,
+    const char *extra, kc_child_t *child)
+{
+#ifdef _WIN32
+    STARTUPINFOA startup = {0};
+    PROCESS_INFORMATION process;
+    SECURITY_ATTRIBUTES attributes = {sizeof(attributes), NULL, TRUE};
+    HANDLE silent;
+    char args[2048];
+    int ok;
+
+    silent = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (silent == INVALID_HANDLE_VALUE) return 0;
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = silent;
+    startup.hStdOutput = silent;
+    startup.hStdError = silent;
+    snprintf(args, sizeof(args), KC_TEST_CLI " %s %s \"%s\"%s%s%s",
+        command, path, text, extra == NULL ? "" : " \"",
+        extra == NULL ? "" : extra, extra == NULL ? "" : "\"");
+    ok = CreateProcessA(NULL, args, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process);
+    CloseHandle(silent);
+    if (!ok) return 0;
+    CloseHandle(process.hThread);
+    *child = process.hProcess;
+    return 1;
+#else
+    pid_t pid = fork();
+
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        int silent = open("/dev/null", O_WRONLY);
+
+        if (silent < 0 || dup2(silent, STDOUT_FILENO) < 0 ||
+            dup2(silent, STDERR_FILENO) < 0) _exit(127);
+        if (silent > STDERR_FILENO) close(silent);
+        execl(KC_TEST_CLI, KC_TEST_CLI, command, path, text, extra, (char *)NULL);
+        _exit(127);
+    }
+    *child = pid;
+    return 1;
+#endif
+}
+
+/**
+ * Reap an operation and check its exit code.
+ * @param child Started process.
+ * @return Nonzero if the operation succeeded.
+ */
+static int kc_child_wait(kc_child_t child)
+{
+#ifdef _WIN32
+    DWORD code = 1;
+    int ok = WaitForSingleObject(child, INFINITE) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child, &code) && code == 0;
+
+    CloseHandle(child);
+    return ok;
+#else
+    int status;
+    pid_t result;
+
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+/**
+ * Count records without reinforcing them.
+ * @param text Borrowed reference.
+ * @param userdata Receives the count.
+ * @return void
+ */
+static void kc_count_text(const char *text, void *userdata)
+{
+    size_t *count = userdata;
+
+    (void)text;
+    (*count)++;
+}
+
+/**
+ * Exercise stale handles and overlapping processes on the same memory.
+ * @param path Disposable fixture base path.
+ * @return Nonzero if every acknowledged write remains visible.
+ */
+static int kc_concurrent_test(const char *path)
+{
+    const char *names[] = {"First concurrent observation", "Second concurrent observation",
+        "Third concurrent observation", "Fourth concurrent observation",
+        "Fifth concurrent observation"};
+    kc_funes_t *a = NULL, *b = NULL;
+    kc_embdex_db_t *db = NULL;
+    const char *meta = NULL;
+    kc_funes_config_t config;
+    kc_child_t children[5];
+    size_t started = 0, count = 0;
+    char file[1024];
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.concurrent", path);
+    if (kc_funes_open(&a, file) != 0 || kc_funes_open(&b, file) != 0 ||
+        kc_funes_learn(a, "First open handle") != 0 ||
+        kc_funes_learn(b, "Second open handle") != 0 ||
+        kc_funes_get(a, "Second open handle", NULL, NULL) != 0 ||
+        kc_funes_get(b, "First open handle", NULL, NULL) != 0) goto done;
+
+    while (started < 5 && kc_child_start(file, "learn", names[started], NULL,
+            &children[started])) started++;
+    ok = started == 5;
+    for (size_t i = 0; i < started; i++)
+        if (!kc_child_wait(children[i])) ok = 0;
+    if (!ok) goto done;
+
+    for (size_t i = 0; i < 5; i++)
+        if (kc_funes_get(a, names[i], NULL, NULL) != 0) {
+            ok = 0;
+            goto done;
+        }
+    ok = kc_funes_list(b, 0, SIZE_MAX, kc_count_text, &count) == 0 && count == 7;
+    if (!ok) goto done;
+
+    started = 0;
+    while (started < 5 && kc_child_start(file, "search", "First open handle", NULL,
+            &children[started])) started++;
+    ok = started == 5;
+    for (size_t i = 0; i < started; i++)
+        if (!kc_child_wait(children[i])) ok = 0;
+    if (!ok) goto done;
+    ok = kc_embdex_db_open_file(&db, file) == 0 &&
+        kc_embdex_db_meta_get(db, "funes/memory", "searches", &meta) == 0 &&
+        meta != NULL && strcmp(meta, "{\"n\":5,\"misses\":0}") == 0;
+    kc_embdex_db_close(db);
+    db = NULL;
+    if (!ok) goto done;
+
+    started = 0;
+    if (kc_child_start(file, "config", "--recency", "17", &children[started])) started++;
+    if (started == 1 && kc_child_start(file, "config", "--reinforcement", "21",
+            &children[started])) started++;
+    ok = started == 2;
+    for (size_t i = 0; i < started; i++)
+        if (!kc_child_wait(children[i])) ok = 0;
+    if (!ok) goto done;
+
+    ok = kc_funes_get_config(a, &config) == 0 && config.recency == 17 &&
+        config.reinforcement == 21 &&
+        kc_funes_revise(b, names[0], "Revised by another handle") == 0 &&
+        kc_funes_get(a, names[0], NULL, NULL) == KC_FUNES_NOT_FOUND &&
+        kc_funes_get(a, "Revised by another handle", NULL, NULL) == 0 &&
+        kc_funes_forget(a, names[1]) == 0 &&
+        kc_funes_get(b, names[1], NULL, NULL) == KC_FUNES_NOT_FOUND;
+done:
+    if (!ok) fprintf(stderr, "concurrency: started=%zu records=%zu\n", started, count);
+    kc_funes_close(a);
+    kc_funes_close(b);
+    return ok;
+}
+
 /**
  * Check the startup output and reject a memory argument without opening it.
  * @param path Disposable fixture base path.
@@ -889,6 +1320,7 @@ int main(int argc, char **argv)
         kc_examples(argv[1]) && kc_recent(argv[1]);
     int config = kc_config_test(argv[1]);
     int relative = kc_relative(argv[1]);
+    int activation = kc_activation_test(argv[1]) && kc_context_test(argv[1]);
     int memory = graph && config && relative;
     if (!memory)
         fprintf(stderr, "memory: graph=%d configuration=%d semantic recency=%d\n",
@@ -896,7 +1328,9 @@ int main(int argc, char **argv)
     int failure = kc_failure(argv[1]) && kc_foreign(argv[1]) && kc_mixed(argv[1]);
     int surface = kc_surface_test(argv[1]) && kc_crud_surface(argv[1]);
     int crud = kc_crud_test(argv[1]);
-    int failed = !version + !help + !memory + !failure + !surface + !crud;
+    int concurrent = kc_concurrent_test(argv[1]);
+    int failed = !version + !help + !memory + !failure + !surface + !crud + !activation +
+        !concurrent;
 
     printf("[%s] library: version matches manifest\n", version ? "PASS" : "FAIL");
     printf("[%s] CLI: help, startup prompt and invalid arguments\n",
@@ -909,6 +1343,10 @@ int main(int argc, char **argv)
         surface ? "PASS" : "FAIL");
     printf("[%s] memory: exact CRUD, pagination, graph repair and isolation\n",
         crud ? "PASS" : "FAIL");
-    printf("6 tests run, %d failed\n", failed);
+    printf("[%s] memory: contextual links, bounded activation and path reinforcement\n",
+        activation ? "PASS" : "FAIL");
+    printf("[%s] memory: concurrent CLI writes, settings and stale handles\n",
+        concurrent ? "PASS" : "FAIL");
+    printf("8 tests run, %d failed\n", failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -31,6 +31,16 @@ int kc_funes_line(FILE *input, char *line, size_t capacity);
 void kc_funes_quote(const char *text);
 
 /**
+ * Atomically apply only the specified configuration fields.
+ * @param memory Open memory.
+ * @param config Requested values.
+ * @param mask Bits for candidates, results, recency, reinforcement.
+ * @return Funes status.
+ */
+int kc_funes_patch_config(kc_funes_t *memory, const kc_funes_config_t *config,
+    unsigned int mask);
+
+/**
  * Serve MCP tool requests over standard input and output.
  * @param memory Open memory selected at startup.
  * @return Process exit status.

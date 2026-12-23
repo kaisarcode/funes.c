@@ -106,9 +106,9 @@ static int kc_print_workflow(void)
         "   `funes forget FILE TEXT` for authorized removal. Never delete\n"
         "   based on similarity alone. To move an entry, learn it in the\n"
         "   destination and verify it with get before forgetting the source.\n"
-        "5. Use background tasks where supported. Serialize operations on the\n"
-        "   same file, including search, and check completion before relying\n"
-        "   on results. Work on distinct files may run concurrently.\n"
+        "5. Funes serializes native operations on the same memory file.\n"
+        "   Check completion before relying on results. Distinct memory files\n"
+        "   can be used concurrently.\n"
         "6. Delegate only when the task benefits and the host supports it. Give\n"
         "   delegates only the relevant context and authorized access. Verify\n"
         "   their findings before saving durable conclusions.\n", stdout) == EOF ||
@@ -208,10 +208,9 @@ static int kc_config_number(const char *text, unsigned int *value)
  */
 static int kc_configure(kc_funes_t *memory, int argc, char **argv)
 {
-    kc_funes_config_t config;
-    int status = kc_funes_get_config(memory, &config);
+    kc_funes_config_t config = {0};
+    int status;
 
-    if (status != 0) return status;
     if (argc > 3) {
         const char *short_names[] = {"-c", "-n", "-r", "-f"};
         const char *long_names[] = {
@@ -235,8 +234,10 @@ static int kc_configure(kc_funes_t *memory, int argc, char **argv)
                 return KC_FUNES_EINVAL;
             seen |= 1u << option;
         }
-        return kc_funes_set_config(memory, &config);
+        return kc_funes_patch_config(memory, &config, seen);
     }
+    status = kc_funes_get_config(memory, &config);
+    if (status != 0) return status;
     printf("candidates=%u\nresults=%u\nrecency=%u\nreinforcement=%u\n",
         config.candidates, config.results, config.recency, config.reinforcement);
     return 0;
