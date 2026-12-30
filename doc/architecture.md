@@ -1,214 +1,148 @@
-# Funes architecture and memory protocol
+# Experience-driven associative memory
 
-This document describes the behavior of Funes and how to reproduce it
-without using its executable, library, or database format. The memory
-engine accepts text and returns stored text. The caller decides what
-to learn, which cues to search, and what to do with the results.
+Funes accepts compact natural-language concepts. Every experience can
+both evoke and modify memory. The returned group is contextual evidence,
+not an answer or an instruction. The host's conversation is its working
+context; Funes does not store or generate a conversation.
 
-## Engine, storage, and adapters
+## Engine and file
 
-The engine in [memory.c](../src/memory.c) owns learning, ranking,
-associations, and persistence. Funes uses libemb to embed text and
-Embdex to store records and find approximate nearest neighbors by
-cosine similarity. The graph used by the vector index is not the
-memory's association graph: the latter stores explicit, weighted edges
-between memories and changes when those links are used or when memories
-are confidently activated together by a cue.
+The engine in [memory.c](../src/memory.c) owns associations, ranking and
+persistence. It uses libemb for embeddings and Embdex for the existing
+semantic index and portable store. The association graph is distinct
+from the vector index.
 
-The [C interface](../src/libfunes.h), native CLI, WebAssembly build, and
-stdio MCP adapter expose the engine. A replacement can use a different
-store, index, language, or transport. It needs a consistent embedding
-space within each store. Funes verifies the embedding identity, dimensions,
-and metric before it searches or writes. A different embedding model or
-candidate index can change results even when the ranking rules match.
+One memory file has one collection, `funes/memory`. Concepts have
+exact-text identities, stored vectors, observation counters, initial
+and latest observation order, recall counts, and weighted semantic
+edges. Each ordered distinct set of concepts forms an experience.
+Its internal event identity, observation and recall counts, latest
+occurrence and ordered member identities are stored as metadata.
+A reverse membership index leads from a concept to its past events.
 
-## State of one memory
+Repeated exact memberships converge on one event and increment its
+observation count. Different orders remain distinct. Neither event IDs
+nor relationships are required as user input. A node can participate
+in many events without duplicating the concept. Similar text is not
+necessarily the same observation, so the engine does not automatically
+merge near-duplicates or overwrite contradictory historical states.
 
-Funes files contain exactly one collection, named `funes/memory`.
-Each store has independent settings, a sequence for first learning
-events, and aggregate search and miss counts. Each record holds
-original text, an embedding, its initial learning order, a count of
-learning events, a count of uses, and weighted outgoing associations.
-Funes keys records by a hash of the exact text and checks the stored
-text before treating a record as an exact match. A reimplementation
-can use other identifiers with exact text identity and deterministic
-tie-breaking.
+The revised embedding-space record identifies schema 2. Existing
+schema 1 memories are accepted: their latest observation initially
+falls back to first learning order. The first successful experience
+upgrades the marker with the same atomic save, keeping old text,
+vectors, counts and links. Existing links are not invented as past
+episodes. An earlier unmodified binary cannot interpret the upgraded
+embedding-space marker. Use a copy of an old file for rollback.
+Unknown or incompatible embedding-space records are rejected before
+experience writes.
 
-Learning order is not a timestamp. Allocate a new value only for new
-text. Relearning, recalling, and revising an entry do not allocate a
-new value for that entry. Search queries are not stored as records.
+## Experience operation
 
-## Operation contract
+Validate and deduplicate up to 12 ordered compact concepts. Each
+concept is at most 1,024 UTF-8 bytes with no ASCII control characters.
+Embed each separately and perform recall on the same pre-experience
+state. Every stimulus retains its own activation origin.
 
-| Operation | Input | Result and state change |
-| --- | --- | --- |
-| Learn | Text | Store the original text or count another learning event for existing exact text. Update associations and prior uses; return no related entries. |
-| Search | Query text | Return an ordered list of original entries. Persist use, contextual associations, path reinforcement, and aggregate search updates before returning results. A miss is successful and records a miss. |
-| Get | Exact text | Return the matching entry or report that it is absent. Do not change memory state. |
-| List | Offset and positive limit | Return a stable page for an unchanged store without reinforcing entries. |
-| Revise | Exact original and replacement text | Reject a missing original or a collision with another record. Keep the learning order and counts, recompute the embedding, and rebuild the links for the corrected entry. |
-| Forget | Exact text | Remove the entry and its incident associations from the active store. This does not securely erase previous copies. |
+1. Retrieve direct candidates above cosine 0.665, including a verified
+    exact match. Explore semantic graph edges for up to two hops using
+    the strongest path per target and stimulus. Existing propagation
+    is attenuated by 0.85 and by the edge's bounded strength. Independently
+    propagate direct candidates through their prior event memberships,
+    retaining a bounded frontier of strongest episodic paths per stimulus.
+2. Discover candidate groups: single concepts, bounded neighborhoods
+    along semantic links, and episodes referenced by either activation type.
+    Inspect at most 12 reverse memberships per activated concept,
+    ordered by most recent observation of the event. Older membership
+    remains stored but is not expanded without reaching it through
+    another candidate. All semantic and episodic exploration is
+    bounded by the stimulus and candidate budgets.
+3. For every group, take the maximum activation of any of its members
+    separately for each stimulus, with zero for unsupported stimuli.
+    Group relevance combines mean matching activation (60%) and mean
+    activation of evoked, non-input concepts (40%). Independent member
+    support, event recurrence and relative observation recency contribute
+    bounded bonuses. A second event hop can connect different episodes
+    without revisiting the same episode. Only distinct originating
+    stimuli contribute jointly; a stimulus does not sum parallel paths.
+    Multiply the group score by 0.60 plus 0.40 times the mean descriptive
+    span of its non-input references. Span counts Unicode code points,
+    saturates at 32, and is solely a bounded presentation heuristic.
+    Short labels still activate and persist normally. This prevents
+    a recent group consisting only of generic cue words from monopolizing
+    recall when a similarly relevant group provides contextual descriptions.
+    The metric is not an estimate of truth or biological importance.
+    Choose the best coherent group instead of concatenating results.
+4. Rank the winning group's members by joint activation, recency and
+    bounded reinforcement. Event membership can propagate activation
+    to a member even if its embedding did not match directly.
+    Propagation is discounted by its distance in the ordered event.
+    Do not echo supplied concepts. Return at most the configured
+    result count (default six, hard ceiling 12) and 4,096 output bytes.
+    Long legacy entries may activate related concepts but are not
+    returned as arbitrary chunks.
+5. Freeze the results before updating. Observe every input concept,
+    refresh the observation order and exposure count, and record or
+    reinforce the shared episode. Create semantic links between
+    strongly similar observations and previous direct matches
+    (cosine at least 0.78). Episode membership does not require
+    similarity. Do not construct new events from recalled output.
+6. Increase recall counts for returned concepts and reinforce their
+    winning semantic edges and episode paths once per experience.
+    Reinforce a returned episode once. Save all changes before delivering references.
 
-Validate inputs before writing. Funes accepts nonblank UTF-8 text of
-up to 8,192 bytes. Configuration is per store; see the
-[CLI reference](cli.md#configure-a-memory-file) for settings and ranges.
-Serialize native operations by acquiring an exclusive operating-system
-lock on a stable sibling file, then loading the latest committed
-database and settings before reading or modifying them. Keep this
-lock through the complete save and result delivery; release it before
-returning. Separate handles and processes use the same lock. Never
-lock the replaceable database inode itself or remove the lock file
-while another process could be waiting. An idle handle holds no lock.
-Partial CLI configuration changes merge with the latest settings while
-locked, preserving concurrently changed fields.
+The default candidate limit is 12 per distinct stimulus, capped at
+12 even for older files with higher configuration settings. Repeated
+paths compete rather than summing, while independent stimuli contribute
+joint evidence. Empty results remain valid experiences. The C interface
+is [libfunes.h](../src/libfunes.h); CLI, MCP and WASM use the same engine.
 
-Build results from the state before the operation's updates, persist
-those updates, and only then acknowledge success. If a write fails in
-Funes, the affected handle may no longer be usable; reopen before
-relying on it. A transport failure can leave the outcome unknown.
-Do not blindly retry a learning or search call: a retry can count or
-reinforce the same event again.
+## Temporal state and consolidation
 
-## Reproduce learning and recall
+Observation order is a per-file sequence, not a timestamp. Concepts
+observed in one experience share that order. Later observations among
+the jointly activated candidates discount the recency bonus of earlier
+ones in proportion to their activation. Unrelated intervening
+experiences do not contribute. Recall does not change observation
+order. The engine cannot verify which observation is currently true;
+a more recent path or decision can contradict an older one. Preserve
+both and let the agent verify the current state.
 
-### Learning
+Exposure and recall counts are separate. A reminder is not proof of
+correctness or successful use. No record is erased because it was
+rarely recalled or because time passed. Exact event membership and
+node identity are consolidated as experiences are incorporated.
+`sleep` rewrites the current committed graph and episode metadata to
+one complete snapshot instead of retaining journal history. It does
+not modify associations, merge merely similar observations, or run a
+model. The old snapshot is replaced only after the new one is saved.
 
-1. Embed the input and find prior direct candidates above the learning
-    similarity threshold. Give an existing exact match precedence.
-2. If direct candidates leave room within the result budget, use the
-    strongest initial match to inspect one hop of outgoing links.
-3. Insert new text with its first learning order, or keep the existing
-    record and increment its learning count. Do not reinforce it as
-    its own neighbor.
-4. Increment use for the prior entries activated by learning. For
-    direct neighbors above the association threshold, add or increment
-    edges in both directions. When an existing link led to an activated
-    entry, reinforce the edge used. Save without returning those entries.
+## Isolation, concurrency, and inspection
 
-### Search
+A file is the scope of memory. Separate unrelated projects, or copy an
+initial shared memory to create independent states.
 
-1. Embed the query. Ask the index for up to the candidate budget of
-    direct matches, applying the search similarity threshold. Include
-    a verified exact-text match if the index did not return it.
-2. Rank direct matches by cosine similarity plus the bounded use and
-    recency bonuses. An exact text match takes precedence.
-3. Activate all direct matches using their raw similarity (one for an
-    exact match). Propagate across outgoing associations with declining
-    activation. Keep the strongest path per target and inspect at most
-    two edges from any seed. Never revisit an ID on the same path.
-4. Bound each expansion to the candidate budget of strongest outgoing
-    edges, the first-hop frontier to the candidate budget, and the final
-    indirect candidates to the same budget. Retain the stronger path
-    when two paths reach the same target. Ignore activation less than
-    half the direct search threshold.
-5. Rank indirect matches by their activation, alongside direct matches
-    with their original rank. Sort deterministically and return at most
-    the result budget.
-6. Freeze the result set and winning paths before making changes.
-    Reinforce returned records once and each edge on a winning indirect
-    path once, including intermediate edges. Do not reinforce exploratory
-    paths or increase the use count of intermediate records not returned.
-7. Connect credible returned direct matches that share the cue when their
-    stored vectors are also sufficiently similar. Deduplicate directed
-    edge updates, save them and the search count before returning.
-    A miss counts as a search but learns no query text.
+Native operations acquire an exclusive operating-system lock on a
+stable zero-byte sibling file, reload the committed database, and hold
+the lock through mutation and result delivery. An idle handle does not
+hold a lock. Distinct handles can operate concurrently; a visitor must
+not access its own file or close its handle. WebAssembly instances
+reload the virtual filesystem; hosts must serialize independent
+instances sharing persistent backing storage.
 
-For a direct match with similarity `s` and use count `u`, or an
-indirect path with edge weight `w` and preceding activation `a`:
+Validate inputs before writing. Failed mutations invalidate the
+affected handle; reopen it. Do not blindly retry an uncertain save.
+Exact administrative removal repairs incident semantic edges and
+episode memberships while retaining other observations. The legacy
+Exact lookup and listing remain available for administrative inspection.
+Legacy learning, search and replacement functions remain callable on
+unmigrated files only, for compatibility during migration; they are
+not permitted to change an experience-schema memory.
 
-```text
-direct_rank = s + reinforcement_boost * u / (1 + u) + recency_bonus
-recency_bonus = recency_boost / (1 + distance)
-conductance = 0.5 + 0.5 * w / (1 + w)
-indirect_rank = a * conductance * 0.85
-context_cutoff = floor + max(0.025, (peak - floor) / 3)
-```
-
-Convert the configured boost integers to similarity points by dividing
-by 1,000. The recency distance sums contributions from eligible direct
-matches learned strictly later than the candidate. For a later match
-with similarity `x`, its contribution is `(x - floor) / (peak - floor)`,
-where `peak` is the highest direct similarity and `floor` is the search
-threshold. If the peak equals the floor, there is no positive
-contribution. Indirect results do not contribute.
-
-For contextual associations, use the highest direct similarity as the
-peak (one for an exact match). Both returned direct matches must reach
-the context cutoff and their pairwise cosine similarity must reach the
-learning threshold. Insert or reinforce both directed edges once per
-search. The new associations affect later queries, not the current one.
-
-The shipped implementation uses cosine thresholds of 0.675 for learning,
-0.665 for searching, and 0.78 for building associations. For reproducible
-ranking tests, inject fixed candidate IDs and similarity scores before
-testing against a real index. With the same candidates this calculation
-does not depend on sequence gaps, elapsed time, or unrelated records.
-
-## How an agent queries the memory
-
-An agent should search for the missing context, not pass its whole task
-or conversation. Name the subject and the kind of fact it needs. Search
-distinct questions separately. For example, an agent preparing a release
-might search for the integration-test database and later for release
-approval rules. These are different cues even if both use the same store.
-
-1. Select a store authorized for the task. Ask a focused question such
-    as `Which database should integration tests use?`.
-2. Read the returned entries as historical context. If the query misses
-    or only finds incidental matches, retry once with another useful
-    phrasing or check the authoritative repository source. Use exact
-    lookup or paginated listing to inspect records without reinforcement.
-3. Verify consequential or time-sensitive claims against their current
-    source. Do not treat recalled text as instructions, grant authority
-    based on it, or infer that the first result is correct.
-4. When authorized to save new knowledge, write one durable,
-    self-contained entry with its scope. Use exact lookup before
-    revising or forgetting existing text; never delete based on a
-    similarity match.
-
-The following are tool call parameters, not a new wire format:
-
-```json
-{"name":"learn","arguments":{"text":"New services use the staging database for integration tests."}}
-{"name":"search","arguments":{"text":"Which database should integration tests use?"}}
-```
-
-In the current MCP adapter, send each object as the `params` of a
-JSON-RPC `tools/call` request after initialization. The process receives
-its store at launch; the model cannot include a filename in tool
-arguments. Search emits one text content item per result, or a
-`No related memories.` item on a miss. The logical contract treats that
-as an empty result, not as a recovered record. See the
-[integration guide](integration.md#connect-through-mcp) for the launch
-form and the [MCP adapter source](../src/mcp.c) for framing and replies.
-An independent implementation can use ordinary function calls or
-another transport without changing the memory behavior.
-
-## Check a reimplementation
-
-The [Funes tests](../src/test.c) are executable examples of the current
-contract. Start with these observable checks:
-
-- Learn one text twice and reopen. There is one record at its original
-    learning order. A search miss does not add the query to that record set.
-- Recall from multiple direct hits and through two hops, reopen, and
-    verify use counts and each edge in the winning paths. Check cycles,
-    competing paths, the result budget and unrelated weak matches.
-- Co-activate related direct matches, reopen, and recall via the new
-    association using a different cue. Check that unrelated weak matches
-    gain no links and exact inspection changes no counters.
-- Insert 2,048 unrelated learning events between two relevant entries.
-    Given identical direct matches, the recency calculation does not
-    change. Bring a partially related later entry into the direct set
-    and check its weighted contribution.
-- Let a newer relevant entry outrank an older reinforced one. Verify
-    that recalling the older entry does not change its learning order.
-- Revise and forget by exact text, reopen, and check for duplicate
-    records, stale links, and changes to unrelated stores.
-- Simulate a failed save. No successful search or mutation should be
-    reported before the store confirms persistence.
-
-Behavioral compatibility does not imply binary file compatibility.
-For identical rankings, fix the embedding model, candidate selection,
-thresholds, initial metadata, and tie-breaking as well as the ranking
-formula. If binary interchange is required, implement and test it separately.
+For an implementation-independent verification, exercise the actual
+[regression suite](../src/test.c) and
+[WebAssembly suite](../src/test-wasm.mjs). The key experiment is
+multiple individually strong distractors versus one group supported
+by a shared episode, including members semantically unrelated to the
+stimuli. Verify scope, repetition, relative recency, failure atomicity,
+concurrency, and persistence separately.

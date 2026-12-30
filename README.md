@@ -1,6 +1,6 @@
 # Funes
 
-Funes is a local, portable semantic memory system for AI agents. It
+Funes is a local, portable associative memory system for AI agents. It
 allows agents to retain knowledge across sessions, learn from previous
 work and build upon their accumulated experience.
 
@@ -22,27 +22,28 @@ below uses the Linux x86-64 binary; for other systems, see
 
 ```sh
 make
-./bin/linux/x86_64/funes learn memory.db "New services use the staging database for integration tests."
-./bin/linux/x86_64/funes search memory.db "Which database should integration tests use?"
+./bin/linux/x86_64/funes memory.db "Funes validation" "Wine" "KCS" "Builds are in bin/"
+./bin/linux/x86_64/funes memory.db "Funes validation" "Wine"
 ```
 
-`learn` creates the file if needed and is silent on success. The search
-returns the memory you stored:
+The first invocation records a shared experience. The second evokes
+historical concepts associated with that experience, for example:
 
 ```text
-Related memories:
-- New services use the staging database for integration tests.
+KCS
+Builds are in bin/
 ```
 
-Reuse the same file in a later session to recall what you learned.
-Give each collection its own file when you want to keep its memories
-separate.
+Each experience can incorporate and evoke concepts at the same time.
+Reuse the same file across sessions, or keep independent files for
+unrelated domains. The optional `funes sleep memory.db` consolidates
+the committed memory into a snapshot without changing its meaning.
 
 ## Documentation
 
-- [Architecture and memory protocol](doc/architecture.md): engine behavior, reimplementation, and agent queries.
+- [Architecture and memory protocol](doc/architecture.md): joint activation, episode membership, and persistence.
 - [Build and test](doc/build.md): prerequisites, targets, and packaging.
-- [Command-line reference](doc/cli.md): inspect, revise, forget, and configure memories.
+- [Command-line reference](doc/cli.md): conceptual experiences and sleep.
 - [Connect an agent or application](doc/integration.md): startup, MCP, C, and WebAssembly.
 - [How memory works](doc/memory.md): association, reinforcement, and recency.
 - [Related work](doc/related-work.md): comparable memory systems and how Funes differs.

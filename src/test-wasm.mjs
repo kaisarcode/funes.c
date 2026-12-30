@@ -34,6 +34,30 @@ function open() {
     assert.notEqual(handle, 0);
 }
 
+/**
+ * Deliver a conceptual experience through the WebAssembly C interface.
+ * @param {string[]} concepts Ordered stimulus concepts.
+ * @return {number} Funes status.
+ */
+function experience(concepts) {
+    const argv = module._malloc(4 * concepts.length);
+    const pointers = [];
+    try {
+        for (const concept of concepts) {
+            const bytes = new TextEncoder().encode(concept + "\0");
+            const pointer = module._malloc(bytes.length);
+            pointers.push(pointer);
+            bytes.forEach((byte, i) => module.setValue(pointer + i, byte, "i8"));
+            module.setValue(argv + 4 * (pointers.length - 1), pointer, "i32");
+        }
+        received.length = 0;
+        return module._kc_funes_experience(handle, argv, concepts.length, visit, 0);
+    } finally {
+        pointers.forEach((pointer) => module._free(pointer));
+        module._free(argv);
+    }
+}
+
 try {
     open();
     settings.forEach((value, i) => module.setValue(config + 4 * i, value, "i32"));
@@ -130,6 +154,27 @@ try {
         "Second handle observation"]));
     assert.equal(received.length, 2);
     console.log("[PASS] WASM: stale handles reload the committed snapshot");
+
+    module._kc_funes_close(otherHandle);
+    otherHandle = 0;
+    module._kc_funes_close(handle);
+    handle = 0;
+    filename = "/episodes.db";
+    open();
+    assert.equal(experience(["Nimbo", "Deployments", "Staging is Aguamarina",
+        "Vera Salcedo approves releases"]), 0);
+    assert.deepEqual(received, []);
+    assert.equal(experience(["Duna", "Deployments", "Duna interface is coral"]), 0);
+    module._kc_funes_close(handle);
+    handle = 0;
+    open();
+    assert.equal(experience(["Nimbo", "Deployments"]), 0);
+    assert.deepEqual(new Set(received), new Set(["Staging is Aguamarina",
+        "Vera Salcedo approves releases"]));
+    assert.equal(module._kc_funes_sleep(handle), 0);
+    assert.equal(experience(["Duna", "Deployments"]), 0);
+    assert.deepEqual(received, ["Duna interface is coral"]);
+    console.log("[PASS] WASM: joint episodes, shared cue, and sleep");
 
 }
 finally {

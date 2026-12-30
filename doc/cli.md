@@ -1,66 +1,67 @@
 # Command-line reference
 
-The CLI accepts a local memory file and plain text. Quote text and
-filenames that contain spaces. Use `funes -h` or `funes --help` to see
-the command forms and `funes -v` or `funes --version` to print the version.
-
-## Store and retrieve memories
+Funes accepts a local memory filename followed by one or more compact
+concepts. Quote concepts and paths containing spaces.
 
 ```sh
-funes learn memory.db "The integration tests use the staging database."
-funes search memory.db "Which database should integration tests use?"
-funes get memory.db "The integration tests use the staging database."
-funes list memory.db 0 20
+funes memory.db "Funes cross-compilation" "Wine validation" "KCS standards"
+funes memory.db "Funes Windows validation" "Wine"
+funes sleep memory.db
 ```
 
-`learn` is silent on success. `search` returns related entries and
-reinforces them. It does not store the query. A search with no matches
-prints `No related memories.` and still counts as a successful search.
+Each invocation records one experience and returns a coherent group of
+historical concepts as plain text, one per line. If no relevant prior
+concepts exist, the command succeeds silently. New concepts never echo
+back from their own experience, and repeated concepts share exact nodes.
 
-`get` uses the full exact text. `get` and `list` emit one JSON string
-per result without reinforcing memories or creating a file. Run
-`list FILE` to show all entries or pass an offset and limit to page
-through a large file. Listing order stays stable while the file is
-unchanged.
+Supply up to 12 concepts per experience. Each is a single line of
+nonblank UTF-8 up to 1,024 bytes. Supply concise meanings with relevant
+qualifiers or factual references, not arbitrary document fragments.
+A call returns at most six entries by default, capped at 12, with a
+total output of at most 4,096 bytes. Errors produce a nonzero exit
+status; successful recall is emitted only after the experience commits.
 
-## Correct, remove, or move an entry
+To explore an evoked idea, share that concept with additional context.
+There is no separate cognitive search, learning, or lookup step.
 
-```sh
-funes revise memory.db "The integration tests use the staging database." "The integration tests use a disposable database."
-funes forget memory.db "The integration tests use a disposable database."
-```
+`sleep` consolidates the committed graph and episodes into a compact
+snapshot without changing the concepts, associations, or observation
+orders. It is optional and does not require a model or schedule.
 
-Both commands require the complete stored text, not a similarity match.
-They are silent on success. A missing original or a revision that would
-duplicate a different entry fails. Errors produce a nonzero exit status.
+Use `funes -h` or `funes --help` for supported ordinary forms and
+`funes -v` or `funes --version` for the version.
 
-To move an entry, learn it in the destination file, verify it with
-`get`, then forget it in the source. This is not atomic: interruption
-can leave both copies. Reinforcement and associations stay local to
-each file. Forgetting removes the entry from current memory, not from
-old journals, snapshots, or backups.
+## Integration
+
+`funes mcp memory.db` serves one memory over standard input and output.
+See [integration](integration.md) for the experience and sleep tools.
+
+## Administrative and compatibility operations
+
+Existing applications can still call earlier exact inspection and
+management commands, including `get`, `list`, `forget`, and `config`.
+They are not part of ordinary experience-based interaction. An exact
+administrative removal also removes the concept from its episodes;
+remaining episode members are retained. Removal does not erase backups
+or historical data in old files. Corrections to experienced concepts
+should be submitted as new observations. Legacy exact replacement
+rejects an observation belonging to an episode.
+
+The earlier `learn` and `search` entry points are retained for clients
+migrating to the experience contract but are not advertised as ordinary
+commands or MCP tools. Learning, searching and replacement through
+those old operations are rejected once a file has recorded an experience. An earlier `funes init` integration now prints
+the concise experience workflow.
 
 ## Configure a memory file
 
 ```sh
 funes config memory.db
-funes config memory.db --candidates 48 --results 12
-funes config memory.db --recency 0
-funes config --help
+funes config memory.db --candidates 12 --results 6
 ```
 
-Without options, `config` prints the effective settings as `key=value`
-lines. Set only what you want to change. Options may appear in any order;
-unknown, invalid, or repeated options do not change the settings.
-
-| Option | Setting | Default |
-| --- | --- | --- |
-| `-c`, `--candidates` | Maximum direct candidates considered | 12 |
-| `-n`, `--results` | Maximum memories returned | 6 |
-| `-r`, `--recency` | Recency boost | 50 |
-| `-f`, `--reinforcement` | Reinforcement boost | 15 |
-
-The result limit must be positive and no greater than the candidate
-budget. Each boost is expressed in thousandths of a similarity point
-and accepts values from 0 to 1000. Zero disables that boost. Settings
-are stored in the file and used through the CLI, MCP, C, and WebAssembly.
+Stored configuration is compatible with existing files. Experience
+operations apply the bounded candidate and result limits above even
+when an earlier configuration specifies higher values. Recency and
+reinforcement remain configurable independently in thousandths of a
+similarity point. Zero disables the corresponding bonus.

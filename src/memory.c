@@ -20,6 +20,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -41,6 +45,9 @@
 #define KC_BOOST_SCALE 1000
 #define KC_ACTIVATION_DECAY 0.85
 #define KC_CONTEXT_MARGIN 0.025
+#define KC_EPISODE_BUDGET 12
+#define KC_SPACE_V1 "{\"model\":\"libemb-" KC_FUNES_EMB_REF "\"}"
+#define KC_SPACE_V2 "{\"model\":\"libemb-" KC_FUNES_EMB_REF "\",\"schema\":2}"
 
 struct kc_funes {
     kc_embdex_db_t *db;
@@ -58,6 +65,7 @@ typedef struct {
     unsigned int times;
     unsigned int use;
     unsigned int learned;
+    unsigned int observed;
     size_t count;
     size_t capacity;
     kc_edge_t *edges;
@@ -321,8 +329,13 @@ static int kc_node_read(kc_funes_t *memory, const char *id, kc_node_t *node,
     p++;
     if (strncmp(p, ",\"learned\":", 11) != 0) goto malformed;
     p += 11;
-    if (kc_count(&p, &node->learned) && node->learned &&
-        strcmp(p, "}") == 0) return 0;
+    if (!kc_count(&p, &node->learned) || !node->learned) goto malformed;
+    if (strncmp(p, ",\"observed\":", 12) == 0) {
+        p += 12;
+        if (!kc_count(&p, &node->observed) || node->observed < node->learned)
+            goto malformed;
+    }
+    if (strcmp(p, "}") == 0) return 0;
 malformed:
     free(node->edges);
     node->edges = NULL;
@@ -344,8 +357,8 @@ static int kc_node_write(kc_funes_t *memory, const char *id,
     size_t capacity, size;
     int status;
 
-    if (node->count > (SIZE_MAX - 96) / width) return KC_FUNES_ENOMEM;
-    capacity = 96 + node->count * width;
+    if (node->count > (SIZE_MAX - 128) / width) return KC_FUNES_ENOMEM;
+    capacity = 128 + node->count * width;
     json = malloc(capacity);
     if (json == NULL) return KC_FUNES_ENOMEM;
     size = (size_t)snprintf(json, capacity, "{\"n\":%u,\"use\":%u,\"links\":\"",
@@ -354,8 +367,12 @@ static int kc_node_write(kc_funes_t *memory, const char *id,
         size += (size_t)snprintf(json + size, capacity - size,
             "%s%s:%u", i == 0 ? "" : ",", node->edges[i].id,
             node->edges[i].weight);
-    snprintf(json + size, capacity - size, "\",\"learned\":%u}",
-        node->learned);
+    size += (size_t)snprintf(json + size, capacity - size,
+        "\",\"learned\":%u", node->learned);
+    if (node->observed != 0)
+        size += (size_t)snprintf(json + size, capacity - size,
+            ",\"observed\":%u", node->observed);
+    snprintf(json + size, capacity - size, "}");
     status = kc_embdex_db_meta_set(memory->db, KC_MEMORIES, id, json) == 0 ?
         KC_FUNES_OK : KC_FUNES_ESTORE;
     free(json);
@@ -434,7 +451,7 @@ static int kc_hit(const kc_embdex_entry_t *entry, double score, void *userdata)
     strcpy(hit->text, entry->reference);
     memcpy(hit->id, id, sizeof(hit->id));
     hit->score = score;
-    hit->learned = node.learned;
+    hit->learned = node.observed ? node.observed : node.learned;
     hit->rank = score + (double)search->memory->config.reinforcement /
         KC_BOOST_SCALE * node.use / (1.0 + node.use);
     if (strcmp(id, search->id) == 0) hit->rank = INFINITY;
@@ -1088,7 +1105,7 @@ static int kc_space(kc_funes_t *memory, size_t dimension, int create)
 {
     const char *stored = NULL;
     size_t current = kc_embdex_db_dimension(memory->db, KC_MEMORIES);
-    const char *space = "{\"model\":\"libemb-" KC_FUNES_EMB_REF "\"}";
+    const char *space = KC_SPACE_V1;
 
     if (current == 0) {
         if (!create) return 1;
@@ -1101,7 +1118,8 @@ static int kc_space(kc_funes_t *memory, size_t dimension, int create)
     if (current != dimension ||
         kc_embdex_db_metric(memory->db, KC_MEMORIES) != KC_HNSW_METRIC_COSINE ||
         kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "space", &stored) != 0 ||
-        stored == NULL || strcmp(stored, space) != 0)
+        stored == NULL || (strcmp(stored, KC_SPACE_V1) != 0 &&
+        strcmp(stored, KC_SPACE_V2) != 0))
         return KC_FUNES_ESPACE;
     return KC_FUNES_OK;
 }
@@ -1463,6 +1481,21 @@ done:
 }
 
 /**
+ * Permit legacy cognitive operations only on unmigrated memory files.
+ * @param memory Open memory.
+ * @return Funes status.
+ */
+static int kc_legacy(kc_funes_t *memory)
+{
+    const char *space = NULL;
+
+    if (kc_embdex_db_dimension(memory->db, KC_MEMORIES) == 0) return 0;
+    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, "space", &space) != 0)
+        return KC_FUNES_ESTORE;
+    return space != NULL && strcmp(space, KC_SPACE_V2) == 0 ? KC_FUNES_EINVAL : 0;
+}
+
+/**
  * Learn a text without returning any historical results.
  * @param memory Open memory.
  * @param text Original observation.
@@ -1476,7 +1509,8 @@ int kc_funes_learn(kc_funes_t *memory, const char *text)
     if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
     status = kc_begin(memory, &lock);
     if (status == 0) {
-        status = kc_interact(memory, text, 1, NULL, NULL);
+        status = kc_legacy(memory);
+        if (status == 0) status = kc_interact(memory, text, 1, NULL, NULL);
         kc_lock_release(&lock);
     }
     return status;
@@ -1499,7 +1533,8 @@ int kc_funes_search(kc_funes_t *memory, const char *text,
     if (!kc_text_valid(text)) return KC_FUNES_EINVAL;
     status = kc_begin(memory, &lock);
     if (status == 0) {
-        status = kc_interact(memory, text, 0, visit, userdata);
+        status = kc_legacy(memory);
+        if (status == 0) status = kc_interact(memory, text, 0, visit, userdata);
         kc_lock_release(&lock);
     }
     return status;
@@ -1791,6 +1826,8 @@ static int kc_reconnect(kc_funes_t *memory, const char *text,
     return status > 0 ? KC_FUNES_EFORMAT : status;
 }
 
+static int kc_episode_detach(kc_funes_t *memory, const char *id, int revise);
+
 /**
  * Remove or revise one exact record in a single durable save.
  * @param memory Open memory.
@@ -1823,7 +1860,9 @@ static int kc_edit(kc_funes_t *memory, const char *text,
         status = kc_vector(replacement, &vector, &dimension);
         if (status != 0) goto done;
     }
-    status = kc_unlink(memory, id);
+    status = kc_episode_detach(memory, id, replacement != NULL);
+    if (status == KC_FUNES_EINVAL) goto done;
+    if (status == 0) status = kc_unlink(memory, id);
     if (status == 0 && kc_embdex_db_del(memory->db, KC_MEMORIES, id) != 0)
         status = KC_FUNES_ESTORE;
     if (status == 0 && replacement != NULL) {
@@ -1857,7 +1896,8 @@ int kc_funes_revise(kc_funes_t *memory, const char *text,
     if (!kc_text_valid(text) || !kc_text_valid(replacement)) return KC_FUNES_EINVAL;
     status = kc_begin(memory, &lock);
     if (status == 0) {
-        status = kc_edit(memory, text, replacement);
+        status = kc_legacy(memory);
+        if (status == 0) status = kc_edit(memory, text, replacement);
         kc_lock_release(&lock);
     }
     return status;
@@ -1880,5 +1920,1119 @@ int kc_funes_forget(kc_funes_t *memory, const char *text)
         status = kc_edit(memory, text, NULL);
         kc_lock_release(&lock);
     }
+    return status;
+}
+
+typedef struct {
+    char (*ids)[KC_ID_SIZE];
+    size_t count;
+    size_t capacity;
+} kc_ids_t;
+
+typedef struct {
+    char id[KC_ID_SIZE];
+    char members[KC_FUNES_EXPERIENCE_MAX][KC_ID_SIZE];
+    size_t count;
+    unsigned int times;
+    unsigned int use;
+    unsigned int last;
+} kc_episode_t;
+
+typedef struct {
+    const char *text;
+    char id[KC_ID_SIZE];
+    float *vector;
+    size_t dimension;
+    kc_search_t search;
+    kc_frontier_t episodes;
+} kc_stimulus_t;
+
+#define KC_GROUP_MEMBERS (KC_EPISODE_BUDGET + 1)
+
+typedef struct {
+    char ids[KC_GROUP_MEMBERS][KC_ID_SIZE];
+    size_t count;
+    kc_episode_t episode;
+    double score;
+} kc_group_t;
+
+typedef struct {
+    char id[KC_ID_SIZE];
+    double span;
+} kc_detail_t;
+
+typedef struct {
+    kc_funes_t *memory;
+    kc_stimulus_t *stimuli;
+    size_t count;
+    kc_group_t best;
+    kc_detail_t *details;
+    size_t detail_count;
+    size_t detail_capacity;
+    unsigned int orders[KC_FUNES_EXPERIENCE_MAX * (3 * KC_EPISODE_BUDGET + 1)];
+    double activity[KC_FUNES_EXPERIENCE_MAX * (3 * KC_EPISODE_BUDGET + 1)];
+    size_t active;
+} kc_experience_t;
+
+/**
+ * Append a unique ID to an expandable list.
+ * @param list List of IDs.
+ * @param id Identifier to add.
+ * @return Funes status.
+ */
+static int kc_ids_add(kc_ids_t *list, const char *id)
+{
+    for (size_t i = 0; i < list->count; i++)
+        if (!strcmp(list->ids[i], id)) return 0;
+    if (list->count == list->capacity) {
+        void *next = kc_grow(list->ids, &list->capacity, sizeof(*list->ids));
+
+        if (next == NULL) return KC_FUNES_ENOMEM;
+        list->ids = next;
+    }
+    memcpy(list->ids[list->count++], id, KC_ID_SIZE);
+    return 0;
+}
+
+/**
+ * Read comma-separated fixed-width identities from metadata.
+ * @param cursor Input positioned at first identifier or closing quote.
+ * @param list Receives distinct IDs in encountered order.
+ * @param limit Maximum number of IDs retained.
+ * @return Funes status.
+ */
+static int kc_ids_read(const char **cursor, kc_ids_t *list, size_t limit)
+{
+    const char *p = *cursor;
+    int status = 0;
+
+    while (*p != '"') {
+        char id[KC_ID_SIZE];
+
+        if (strspn(p, "0123456789abcdef") != KC_ID_SIZE - 1)
+            return KC_FUNES_EFORMAT;
+        memcpy(id, p, KC_ID_SIZE - 1);
+        id[KC_ID_SIZE - 1] = 0;
+        p += KC_ID_SIZE - 1;
+        if (list->count < limit) status = kc_ids_add(list, id);
+        if (status != 0) return status;
+        if (*p != '"' && (*p++ != ',' || *p == '"')) return KC_FUNES_EFORMAT;
+    }
+    *cursor = p + 1;
+    return 0;
+}
+
+/**
+ * Read an individual's reverse membership index, newest occurrence first.
+ * @param memory Open memory.
+ * @param id Concept identifier.
+ * @param ids Receives the event identities.
+ * @param limit Maximum events retained.
+ * @return Funes status.
+ */
+static int kc_memberships(kc_funes_t *memory, const char *id, kc_ids_t *ids, size_t limit)
+{
+    char key[KC_ID_SIZE + 8];
+    const char *p = NULL;
+    int status;
+
+    snprintf(key, sizeof(key), "member:%s", id);
+    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, key, &p) != 0)
+        return KC_FUNES_ESTORE;
+    if (p == NULL) return 0;
+    if (strncmp(p, "{\"events\":\"", 11) != 0) return KC_FUNES_EFORMAT;
+    p += 11;
+    status = kc_ids_read(&p, ids, limit);
+    return status != 0 ? status : strcmp(p, "}") == 0 ? 0 : KC_FUNES_EFORMAT;
+}
+
+/**
+ * Update one reverse index without duplicating event references.
+ * @param memory Open memory.
+ * @param id Concept identifier.
+ * @param event Episode identity.
+ * @param add Nonzero to place the event first, zero to remove it.
+ * @return Funes status.
+ */
+static int kc_membership_update(kc_funes_t *memory, const char *id, const char *event,
+    int add)
+{
+    kc_ids_t ids = {0};
+    char key[KC_ID_SIZE + 8], *json = NULL;
+    size_t size = 0, used = 0;
+    int status = kc_memberships(memory, id, &ids, SIZE_MAX);
+
+    if (status != 0) goto done;
+    if (ids.count > (SIZE_MAX - 64) / KC_ID_SIZE) {
+        status = KC_FUNES_ENOMEM;
+        goto done;
+    }
+    size = 64 + ids.count * KC_ID_SIZE;
+    json = malloc(size);
+    if (json == NULL) {
+        status = KC_FUNES_ENOMEM;
+        goto done;
+    }
+    used = (size_t)snprintf(json, size, "{\"events\":\"%s", add ? event : "");
+    int any = add;
+    for (size_t i = 0; i < ids.count; i++) {
+        if (!strcmp(ids.ids[i], event)) continue;
+        used += (size_t)snprintf(json + used, size - used, "%s%s",
+            any ? "," : "", ids.ids[i]);
+        any = 1;
+    }
+    snprintf(json + used, size - used, "\"}");
+    snprintf(key, sizeof(key), "member:%s", id);
+    if (kc_embdex_db_meta_set(memory->db, KC_MEMORIES, key, any ? json : NULL) != 0)
+        status = KC_FUNES_ESTORE;
+done:
+    free(json);
+    free(ids.ids);
+    return status;
+}
+
+/**
+ * Identify an ordered membership without indexing it as semantic text.
+ * @param episode Episode with distinct ordered member IDs.
+ * @return void
+ */
+static void kc_episode_id(kc_episode_t *episode)
+{
+    char members[KC_ID_SIZE * KC_FUNES_EXPERIENCE_MAX] = {0};
+
+    for (size_t i = 0; i < episode->count; i++)
+        memcpy(members + i * (KC_ID_SIZE - 1), episode->members[i], KC_ID_SIZE - 1);
+    kc_id(members, episode->id);
+}
+
+/**
+ * Read the complete, bounded record of an episode.
+ * @param memory Open memory.
+ * @param id Internal event identity.
+ * @param episode Receives persisted event information.
+ * @return Zero, one if absent, or a negative error.
+ */
+static int kc_episode_read(kc_funes_t *memory, const char *id, kc_episode_t *episode)
+{
+    char key[KC_ID_SIZE + 8];
+    const char *p = NULL;
+    kc_ids_t members = {0};
+    int status = KC_FUNES_EFORMAT;
+
+    memset(episode, 0, sizeof(*episode));
+    snprintf(key, sizeof(key), "event:%s", id);
+    if (kc_embdex_db_meta_get(memory->db, KC_MEMORIES, key, &p) != 0)
+        return KC_FUNES_ESTORE;
+    if (p == NULL) return KC_FUNES_NOT_FOUND;
+    if (strncmp(p, "{\"n\":", 5) != 0) return status;
+    p += 5;
+    if (!kc_count(&p, &episode->times) || !episode->times ||
+        strncmp(p, ",\"use\":", 7) != 0) return status;
+    p += 7;
+    if (!kc_count(&p, &episode->use) || strncmp(p, ",\"last\":", 8) != 0)
+        return status;
+    p += 8;
+    if (!kc_count(&p, &episode->last) || !episode->last ||
+        strncmp(p, ",\"members\":\"", 12) != 0) return status;
+    p += 12;
+    status = kc_ids_read(&p, &members, KC_FUNES_EXPERIENCE_MAX + 1);
+    if (status == 0 && (!members.count || members.count > KC_FUNES_EXPERIENCE_MAX ||
+            strcmp(p, "}") != 0)) status = KC_FUNES_EFORMAT;
+    if (status == 0) {
+        episode->count = members.count;
+        memcpy(episode->members, members.ids, members.count * sizeof(*members.ids));
+        kc_episode_id(episode);
+        if (strcmp(id, episode->id) != 0) status = KC_FUNES_EFORMAT;
+    }
+    free(members.ids);
+    return status;
+}
+
+/**
+ * Persist one episode independently of the similarity index.
+ * @param memory Open memory.
+ * @param episode Complete event state.
+ * @return Funes status.
+ */
+static int kc_episode_write(kc_funes_t *memory, const kc_episode_t *episode)
+{
+    char key[KC_ID_SIZE + 8], json[128 + KC_ID_SIZE * KC_FUNES_EXPERIENCE_MAX];
+    size_t size = (size_t)snprintf(json, sizeof(json),
+        "{\"n\":%u,\"use\":%u,\"last\":%u,\"members\":\"",
+        episode->times, episode->use, episode->last);
+
+    for (size_t i = 0; i < episode->count; i++)
+        size += (size_t)snprintf(json + size, sizeof(json) - size, "%s%s",
+            i ? "," : "", episode->members[i]);
+    snprintf(json + size, sizeof(json) - size, "\"}");
+    snprintf(key, sizeof(key), "event:%s", episode->id);
+    return kc_embdex_db_meta_set(memory->db, KC_MEMORIES, key, json) == 0 ?
+        0 : KC_FUNES_ESTORE;
+}
+
+/**
+ * Saturate arithmetic for persistent event counters.
+ * @param a First count.
+ * @param b Second count.
+ * @return Combined count.
+ */
+static unsigned int kc_saturate(unsigned int a, unsigned int b)
+{
+    return a > UINT_MAX - b ? UINT_MAX : a + b;
+}
+
+/**
+ * Merge an observed episode and maintain its reverse membership index.
+ * @param memory Open memory.
+ * @param episode State to merge.
+ * @return Funes status.
+ */
+static int kc_episode_merge(kc_funes_t *memory, kc_episode_t *episode)
+{
+    kc_episode_t existing;
+    int status;
+
+    kc_episode_id(episode);
+    status = kc_episode_read(memory, episode->id, &existing);
+    if (status == 0) {
+        if (existing.count != episode->count ||
+            memcmp(existing.members, episode->members,
+                episode->count * KC_ID_SIZE) != 0) return KC_FUNES_EFORMAT;
+        episode->times = kc_saturate(existing.times, episode->times);
+        episode->use = kc_saturate(existing.use, episode->use);
+        if (existing.last > episode->last) episode->last = existing.last;
+    } else if (status != KC_FUNES_NOT_FOUND) return status;
+    status = kc_episode_write(memory, episode);
+    for (size_t i = 0; i < episode->count && status == 0; i++)
+        status = kc_membership_update(memory, episode->members[i], episode->id, 1);
+    return status;
+}
+
+/**
+ * Remove a concept from its episodes without discarding their other members.
+ * @param memory Open memory.
+ * @param id Concept selected for removal.
+ * @param revise Nonzero for legacy replacement.
+ * @return Funes status.
+ */
+static int kc_episode_detach(kc_funes_t *memory, const char *id, int revise)
+{
+    kc_ids_t events = {0};
+    int status = kc_memberships(memory, id, &events, SIZE_MAX);
+
+    if (status == 0 && revise && events.count) status = KC_FUNES_EINVAL;
+    for (size_t i = 0; i < events.count && status == 0; i++) {
+        kc_episode_t event, reduced;
+        char key[KC_ID_SIZE + 8];
+
+        status = kc_episode_read(memory, events.ids[i], &event);
+        if (status != 0) break;
+        reduced = event;
+        reduced.count = 0;
+        for (size_t j = 0; j < event.count && status == 0; j++) {
+            status = kc_membership_update(memory, event.members[j], event.id, 0);
+            if (strcmp(id, event.members[j]) != 0)
+                memcpy(reduced.members[reduced.count++], event.members[j], KC_ID_SIZE);
+        }
+        if (status == 0 && reduced.count == event.count) status = KC_FUNES_EFORMAT;
+        snprintf(key, sizeof(key), "event:%s", event.id);
+        if (status == 0 && kc_embdex_db_meta_set(memory->db, KC_MEMORIES, key, NULL) != 0)
+            status = KC_FUNES_ESTORE;
+        if (status == 0 && reduced.count > 0) status = kc_episode_merge(memory, &reduced);
+    }
+    free(events.ids);
+    return status > 0 ? KC_FUNES_EFORMAT : status;
+}
+
+/**
+ * Get one stimulus-specific candidate before any state changes.
+ * @param stimulus Stimulus search.
+ * @param id Candidate ID.
+ * @return Matching candidate or NULL.
+ */
+static const kc_hit_t *kc_experience_hit(const kc_stimulus_t *stimulus, const char *id)
+{
+    for (size_t i = 0; i < stimulus->search.count; i++)
+        if (!strcmp(stimulus->search.items[i].id, id))
+            return &stimulus->search.items[i];
+    return NULL;
+}
+
+/**
+ * Read activation without recency or repetition bonuses.
+ * @param stimulus Origin stimulus.
+ * @param hit Matching candidate or NULL.
+ * @return Bounded activation.
+ */
+static double kc_strength(const kc_stimulus_t *stimulus, const kc_hit_t *hit)
+{
+    if (hit == NULL) return 0.0;
+    if (!strcmp(stimulus->id, hit->id)) return 1.0;
+    return fmin(1.0, fmax(0.0, *hit->via ? hit->rank : hit->score));
+}
+
+/**
+ * Retrieve the strongest episodic activation for one stimulus and node.
+ * @param stimulus Input origin.
+ * @param id Target concept.
+ * @return Winning event path or NULL.
+ */
+static const kc_activation_t *kc_event_hit(const kc_stimulus_t *stimulus, const char *id)
+{
+    for (size_t i = 0; i < stimulus->episodes.count; i++)
+        if (!strcmp(stimulus->episodes.items[i].id, id)) return &stimulus->episodes.items[i];
+    return NULL;
+}
+
+/**
+ * Combine semantic and episodic activation, retaining the strongest path.
+ * @param stimulus Input origin.
+ * @param id Target concept.
+ * @return Bounded activation.
+ */
+static double kc_joint_strength(const kc_stimulus_t *stimulus, const char *id)
+{
+    const kc_activation_t *event = kc_event_hit(stimulus, id);
+
+    return fmax(kc_strength(stimulus, kc_experience_hit(stimulus, id)),
+        event == NULL ? 0.0 : event->score);
+}
+
+/**
+ * Propagate a stimulus through historical event membership.
+ * @param memory Open memory.
+ * @param stimulus Input origin and its direct candidates.
+ * @return Funes status.
+ */
+static int kc_experience_episodes(kc_funes_t *memory, kc_stimulus_t *stimulus)
+{
+    kc_search_t *search = &stimulus->search;
+    kc_frontier_t *frontier = &stimulus->episodes;
+    int status = 0;
+
+    frontier->limit = memory->config.candidates;
+    for (size_t i = 0; i < search->count && status == 0; i++) {
+        const kc_hit_t *seed = &search->items[i];
+        kc_ids_t memberships = {0};
+
+        if (*seed->via != 0) continue;
+        status = kc_memberships(memory, seed->id, &memberships, KC_EPISODE_BUDGET);
+        for (size_t j = 0; j < memberships.count && status == 0; j++) {
+            kc_episode_t event;
+            size_t origin = 0;
+
+            status = kc_episode_read(memory, memberships.ids[j], &event);
+            if (status != 0) break;
+            while (origin < event.count && strcmp(seed->id, event.members[origin]) != 0)
+                origin++;
+            if (origin == event.count) {
+                status = KC_FUNES_EFORMAT;
+                break;
+            }
+            for (size_t k = 0; k < event.count && status == 0; k++) {
+                kc_activation_t item = {0};
+                double distance = (double)(k > origin ? k - origin : origin - k);
+                double weight = event.times + (double)event.use;
+
+                if (k == origin) continue;
+                item.score = kc_strength(stimulus, seed) * KC_ACTIVATION_DECAY *
+                    (0.5 + 0.5 * weight / (1.0 + weight)) / (1.0 + 0.12 * distance);
+                if (item.score < KC_SEARCH_FLOOR / 2.0) continue;
+                memcpy(item.id, event.members[k], KC_ID_SIZE);
+                memcpy(item.root, event.id, KC_ID_SIZE);
+                memcpy(item.via, seed->id, KC_ID_SIZE);
+                status = kc_frontier_add(frontier, &item);
+            }
+        }
+        free(memberships.ids);
+    }
+    return status > 0 ? KC_FUNES_EFORMAT : status;
+}
+
+/**
+ * Determine whether an ID belongs to the current experience.
+ * @param experience Current stimuli.
+ * @param id Candidate ID.
+ * @return Nonzero for supplied concepts.
+ */
+static int kc_experience_input(const kc_experience_t *experience, const char *id)
+{
+    for (size_t i = 0; i < experience->count; i++)
+        if (!strcmp(experience->stimuli[i].id, id)) return 1;
+    return 0;
+}
+
+/**
+ * Get historical candidates and their strongest bounded semantic paths.
+ * @param memory Open memory.
+ * @param stimulus Valid stimulus with an embedding.
+ * @return Funes status.
+ */
+static int kc_stimulus_recall(kc_funes_t *memory, kc_stimulus_t *stimulus)
+{
+    kc_search_t *search = &stimulus->search;
+    kc_node_t node;
+    int status = kc_space(memory, stimulus->dimension, 0);
+
+    *search = (kc_search_t){.memory = memory, .id = stimulus->id, .input = stimulus->text};
+    if (status == 1) return 0;
+    if (status != 0) return status;
+    if (kc_embdex_db_search(memory->db, KC_MEMORIES, stimulus->vector,
+            memory->config.candidates, KC_SEARCH_FLOOR, NULL, kc_hit, search) != 0)
+        return KC_FUNES_ESTORE;
+    if (search->status != 0) return search->status;
+    status = kc_node_read(memory, stimulus->id, &node, 0);
+    if (status == 0) {
+        const char *expected = stimulus->text;
+
+        if (kc_embdex_db_get(memory->db, KC_MEMORIES, stimulus->id, kc_exact,
+                &expected) != 0 || expected != NULL) return KC_FUNES_EFORMAT;
+        if (kc_embdex_db_get(memory->db, KC_MEMORIES, stimulus->id,
+                kc_hit_one, search) != 0) return KC_FUNES_ESTORE;
+        if (search->status != 0) return search->status;
+    } else if (status < 0) return status;
+    return kc_expand_search(search, KC_SEARCH_FLOOR);
+}
+
+/**
+ * Relative observation recency among conceptually activated records.
+ * @param experience Current activation.
+ * @param order Last observed sequence number.
+ * @return Bounded recency fraction.
+ */
+static double kc_experience_recency(const kc_experience_t *experience,
+    unsigned int order)
+{
+    double distance = 0.0;
+
+    for (size_t i = 0; i < experience->active; i++)
+        if (experience->orders[i] > order) distance += experience->activity[i];
+    return 1.0 / (1.0 + distance);
+}
+
+/**
+ * Activate a member through its own match or a prior episode.
+ * @param stimulus One input origin.
+ * @param group Candidate historical group.
+ * @param member Target member index.
+ * @param semantic Receives a winning semantic path, or NULL.
+ * @param event Receives a winning prior event ID, or NULL.
+ * @return Strongest bounded member activation.
+ */
+static double kc_member_strength(const kc_stimulus_t *stimulus,
+    const kc_group_t *group, size_t member, const kc_hit_t **semantic, const char **event)
+{
+    const kc_hit_t *match = kc_experience_hit(stimulus, group->ids[member]);
+    const kc_activation_t *direct = kc_event_hit(stimulus, group->ids[member]);
+    double best = kc_strength(stimulus, match);
+    const char *prior_event = NULL;
+
+    if (direct != NULL && direct->score > best) {
+        best = direct->score;
+        prior_event = direct->root;
+        match = NULL;
+    }
+    for (size_t k = 0; k < group->count && group->episode.count > 0; k++) {
+        const kc_hit_t *hit = kc_experience_hit(stimulus, group->ids[k]);
+        const kc_activation_t *prior = kc_event_hit(stimulus, group->ids[k]);
+        double distance = (double)(member > k ? member - k : k - member);
+        double weight = group->episode.times + (double)group->episode.use;
+        double source = hit != NULL && *hit->root == 0 ? kc_strength(stimulus, hit) : 0.0;
+        const char *root = NULL;
+
+        if (prior != NULL && strcmp(prior->root, group->episode.id) != 0 &&
+            strcmp(prior->via, group->ids[member]) != 0 && prior->score > source) {
+            source = prior->score;
+            root = prior->root;
+        }
+        double path = source * KC_ACTIVATION_DECAY *
+            (0.5 + 0.5 * weight / (1.0 + weight)) / (1.0 + 0.12 * distance);
+
+        if (path > best) {
+            best = path;
+            prior_event = root;
+            match = root != NULL ? NULL : hit;
+        }
+    }
+    if (semantic != NULL) *semantic = match;
+    if (event != NULL) *event = prior_event;
+    return best;
+}
+
+/**
+ * Estimate descriptive span without classifying or deleting concepts.
+ * @param text Historical reference, or NULL if reached only by association.
+ * @return Small bounded preference for contextual descriptions over bare cues.
+ */
+static double kc_description_span(const char *text)
+{
+    size_t width = 0;
+
+    if (text == NULL) return 0.5;
+    for (const unsigned char *p = (const unsigned char *)text; *p && width < 32; p++)
+        if ((*p & 0xc0) != 0x80) width++;
+    return fmax(0.0, ((double)width - 6.0) / 26.0);
+}
+
+/**
+ * Read the descriptive span of an actual stored concept.
+ * @param entry Borrowed database reference.
+ * @param score Unused index score.
+ * @param userdata Receives the descriptive span, or -1 for a long entry.
+ * @return One to stop iteration.
+ */
+static int kc_detail_ref(const kc_embdex_entry_t *entry, double score, void *userdata)
+{
+    double *span = userdata;
+
+    (void)score;
+    *span = strlen(entry->reference) <= KC_FUNES_CONCEPT_MAX ?
+        kc_description_span(entry->reference) : -1.0;
+    return 1;
+}
+
+/**
+ * Resolve and cache the span even for a concept reached only by an episode.
+ * @param experience Current activation.
+ * @param id Candidate identity.
+ * @param span Receives a bounded span or -1 for an ineligible long entry.
+ * @return Funes status.
+ */
+static int kc_detail(kc_experience_t *experience, const char *id, double *span)
+{
+    for (size_t i = 0; i < experience->detail_count; i++) {
+        if (!strcmp(experience->details[i].id, id)) {
+            *span = experience->details[i].span;
+            return 0;
+        }
+    }
+    *span = -2.0;
+    if (kc_embdex_db_get(experience->memory->db, KC_MEMORIES, id,
+            kc_detail_ref, span) != 0) return KC_FUNES_ESTORE;
+    if (*span < -1.0) return KC_FUNES_EFORMAT;
+    if (experience->detail_count == experience->detail_capacity) {
+        kc_detail_t *next = kc_grow(experience->details, &experience->detail_capacity,
+            sizeof(*next));
+
+        if (next == NULL) return KC_FUNES_ENOMEM;
+        experience->details = next;
+    }
+    kc_detail_t *detail = &experience->details[experience->detail_count++];
+
+    memcpy(detail->id, id, KC_ID_SIZE);
+    detail->span = *span;
+    return 0;
+}
+
+/**
+ * Evaluate one coherent candidate group against every distinct stimulus.
+ * @param experience Current activation.
+ * @param group Candidate neighborhood or event.
+ * @return Funes status.
+ */
+static int kc_group_consider(kc_experience_t *experience, kc_group_t *group)
+{
+    unsigned int recent = 0;
+    double total = 0.0, evoked = 0.0, span = 0.0;
+    size_t coverage = 0, distinct = 0, available = 0;
+    unsigned int members = 0;
+
+    for (size_t j = 0; j < group->count; j++) {
+        double detail;
+        int status;
+
+        if (kc_experience_input(experience, group->ids[j])) continue;
+        status = kc_detail(experience, group->ids[j], &detail);
+        if (status != 0) return status;
+        if (detail < 0.0) continue;
+        span += detail;
+        available++;
+    }
+    if (!available) return 0;
+    for (size_t i = 0; i < experience->count; i++) {
+        const kc_stimulus_t *stimulus = &experience->stimuli[i];
+        double best = 0.0, output = 0.0;
+        size_t member = 0;
+
+        for (size_t j = 0; j < group->count; j++) {
+            const kc_hit_t *hit = kc_experience_hit(stimulus, group->ids[j]);
+            double strength = kc_joint_strength(stimulus, group->ids[j]);
+
+            if (strength > best) {
+                best = strength;
+                member = j;
+            }
+            if (hit != NULL && hit->learned > recent) recent = hit->learned;
+            if (!kc_experience_input(experience, group->ids[j]))
+                output = fmax(output, kc_member_strength(stimulus, group, j, NULL, NULL));
+        }
+        evoked += output;
+        if (best > 0.0) {
+            coverage++;
+            if (!(members & (1u << member))) {
+                members |= 1u << member;
+                distinct++;
+            }
+        }
+        total += best;
+    }
+    if (coverage == 0) return 0;
+    group->score = (0.60 * total + 0.40 * evoked) / experience->count;
+    group->score += 0.025 * distinct / experience->count;
+    if (group->episode.count > 0) {
+        double weight = (double)group->episode.times + group->episode.use;
+
+        group->score += 0.020 * weight / (1.0 + weight);
+        recent = group->episode.last;
+    }
+    group->score += (double)experience->memory->config.recency / KC_BOOST_SCALE *
+        kc_experience_recency(experience, recent);
+    group->score *= 0.60 + 0.40 * span / available;
+    if (group->score > experience->best.score ||
+        (group->score == experience->best.score &&
+            strcmp(group->ids[0], experience->best.ids[0]) < 0))
+        experience->best = *group;
+    return 0;
+}
+
+/**
+ * Add a member to a bounded local neighborhood.
+ * @param group Candidate group.
+ * @param id Member identifier.
+ * @return void
+ */
+static void kc_group_add(kc_group_t *group, const char *id)
+{
+    for (size_t i = 0; i < group->count; i++)
+        if (!strcmp(group->ids[i], id)) return;
+    if (group->count < KC_GROUP_MEMBERS)
+        memcpy(group->ids[group->count++], id, KC_ID_SIZE);
+}
+
+/**
+ * Compare neighborhoods and prior events, retaining only the best group.
+ * @param experience Current activation.
+ * @return Funes status.
+ */
+static int kc_groups(kc_experience_t *experience)
+{
+    kc_ids_t nodes = {0}, events = {0};
+    int status = 0;
+
+    for (size_t i = 0; i < experience->count && status == 0; i++) {
+        const kc_search_t *search = &experience->stimuli[i].search;
+
+        for (size_t j = 0; j < search->count && status == 0; j++)
+            status = kc_ids_add(&nodes, search->items[j].id);
+        const kc_frontier_t *episodes = &experience->stimuli[i].episodes;
+
+        for (size_t j = 0; j < episodes->count && status == 0; j++)
+            status = kc_ids_add(&nodes, episodes->items[j].id);
+    }
+    for (size_t i = 0; i < nodes.count && status == 0; i++) {
+        unsigned int order = 0;
+        double activity = 0.0;
+
+        for (size_t j = 0; j < experience->count; j++) {
+            const kc_stimulus_t *stimulus = &experience->stimuli[j];
+            const kc_hit_t *hit = kc_experience_hit(stimulus, nodes.ids[i]);
+
+            if (hit != NULL) order = hit->learned;
+            activity = fmax(activity, kc_joint_strength(stimulus, nodes.ids[i]));
+        }
+        if (order == 0) {
+            kc_node_t node;
+
+            status = kc_node_read(experience->memory, nodes.ids[i], &node, 0);
+            if (status != 0) {
+                if (status > 0) status = KC_FUNES_EFORMAT;
+                break;
+            }
+            order = node.observed ? node.observed : node.learned;
+        }
+        if (experience->active >= sizeof(experience->orders) / sizeof(*experience->orders)) {
+            status = KC_FUNES_EFORMAT;
+            break;
+        }
+        experience->orders[experience->active] = order;
+        experience->activity[experience->active++] = activity;
+    }
+    for (size_t i = 0; i < nodes.count && status == 0; i++) {
+        kc_group_t group = {0};
+        kc_ids_t memberships = {0};
+        kc_node_t node;
+
+        kc_group_add(&group, nodes.ids[i]);
+        status = kc_group_consider(experience, &group);
+        if (status != 0) break;
+        status = kc_node_read(experience->memory, nodes.ids[i], &node, 1);
+        if (status != 0) {
+            if (status > 0) status = KC_FUNES_EFORMAT;
+            break;
+        }
+        if (node.count > 1) qsort(node.edges, node.count, sizeof(*node.edges), kc_edge_rank);
+        for (size_t j = 0; j < node.count && j < KC_EPISODE_BUDGET; j++) {
+            for (size_t k = 0; k < experience->count; k++)
+                if (kc_experience_hit(&experience->stimuli[k], node.edges[j].id) != NULL)
+                    kc_group_add(&group, node.edges[j].id);
+        }
+        free(node.edges);
+        for (size_t j = 0; j < experience->count; j++) {
+            const kc_search_t *search = &experience->stimuli[j].search;
+
+            for (size_t k = 0; k < search->count; k++) {
+                const kc_hit_t *hit = &search->items[k];
+
+                if (!strcmp(hit->root, nodes.ids[i]) || !strcmp(hit->via, nodes.ids[i]))
+                    kc_group_add(&group, hit->id);
+            }
+        }
+        status = kc_group_consider(experience, &group);
+        if (status == 0) status = kc_memberships(experience->memory, nodes.ids[i],
+            &memberships, KC_EPISODE_BUDGET);
+        for (size_t j = 0; j < memberships.count && status == 0; j++)
+            status = kc_ids_add(&events, memberships.ids[j]);
+        free(memberships.ids);
+    }
+    for (size_t i = 0; i < events.count && status == 0; i++) {
+        kc_group_t group = {0};
+
+        status = kc_episode_read(experience->memory, events.ids[i], &group.episode);
+        if (status != 0) {
+            if (status > 0) status = KC_FUNES_EFORMAT;
+            break;
+        }
+        for (size_t j = 0; j < group.episode.count; j++)
+            kc_group_add(&group, group.episode.members[j]);
+        status = kc_group_consider(experience, &group);
+    }
+    free(nodes.ids);
+    free(events.ids);
+    return status;
+}
+
+/**
+ * Rank members by joint support, episodic activation, and relative recency.
+ * @param experience Current experience after selecting a group.
+ * @param results Historical candidate list to construct.
+ * @return Funes status.
+ */
+static int kc_group_results(kc_experience_t *experience, kc_search_t *results)
+{
+    const kc_group_t *group = &experience->best;
+    int status = 0;
+
+    *results = (kc_search_t){.memory = experience->memory, .input = "", .id = ""};
+    for (size_t j = 0; j < group->count && status == 0; j++) {
+        double strength = 0.0;
+        kc_node_t node;
+        size_t old = results->count;
+
+        if (kc_experience_input(experience, group->ids[j])) continue;
+        for (size_t i = 0; i < experience->count; i++) {
+            const kc_stimulus_t *stimulus = &experience->stimuli[i];
+            double best = kc_member_strength(stimulus, group, j, NULL, NULL);
+
+            strength += best;
+        }
+        if (strength / experience->count < KC_SEARCH_FLOOR / 2.0 &&
+            group->episode.count == 0) continue;
+        if (strength == 0.0) continue;
+        if (kc_embdex_db_get(experience->memory->db, KC_MEMORIES, group->ids[j],
+                kc_hit_one, results) != 0) return KC_FUNES_ESTORE;
+        if (results->status != 0) return results->status;
+        if (results->count == old) return KC_FUNES_EFORMAT;
+        status = kc_node_read(experience->memory, group->ids[j], &node, 0);
+        if (status != 0) return status < 0 ? status : KC_FUNES_EFORMAT;
+        results->items[old].rank = strength / experience->count +
+            (double)experience->memory->config.recency / KC_BOOST_SCALE *
+            kc_experience_recency(experience, node.observed ? node.observed : node.learned) +
+            (double)experience->memory->config.reinforcement / KC_BOOST_SCALE *
+            node.use / (1.0 + node.use);
+    }
+    if (results->count > 1)
+        qsort(results->items, results->count, sizeof(*results->items), kc_rank);
+    return status;
+}
+
+/**
+ * Release historical text and candidate allocations.
+ * @param search Search result owner.
+ * @return void
+ */
+static void kc_search_free(kc_search_t *search)
+{
+    for (size_t i = 0; i < search->count; i++) free(search->items[i].text);
+    free(search->items);
+}
+
+/**
+ * Observe one compact concept, refreshing only its observation order.
+ * @param memory Open memory.
+ * @param stimulus Incoming concept.
+ * @param order Current experience order.
+ * @param changes Pending unique semantic edge updates.
+ * @return Funes status.
+ */
+static int kc_observe(kc_funes_t *memory, const kc_stimulus_t *stimulus,
+    unsigned int order, kc_changes_t *changes)
+{
+    kc_node_t node;
+    int status = kc_node_read(memory, stimulus->id, &node, 1);
+
+    if (status == KC_FUNES_NOT_FOUND) {
+        node.learned = order;
+        status = kc_embdex_db_set(memory->db, KC_MEMORIES, stimulus->id,
+            stimulus->text, stimulus->vector) == 0 ? 0 : KC_FUNES_ESTORE;
+    }
+    if (status == 0) {
+        node.observed = order;
+        node.times = kc_saturate(node.times, 1);
+        status = kc_node_write(memory, stimulus->id, &node);
+    }
+    free(node.edges);
+    for (size_t i = 0; i < stimulus->search.count && status == 0; i++) {
+        const kc_hit_t *hit = &stimulus->search.items[i];
+
+        if (*hit->via || hit->score < KC_ASSOCIATION_FLOOR ||
+            !strcmp(hit->id, stimulus->id)) continue;
+        status = kc_change_add(changes, stimulus->id, hit->id);
+        if (status == 0) status = kc_change_add(changes, hit->id, stimulus->id);
+    }
+    return status;
+}
+
+/**
+ * Validate a compact one-line UTF-8 concept.
+ * @param text Conceptual observation.
+ * @return Nonzero for a bounded, nonblank concept.
+ */
+static int kc_concept_valid(const char *text)
+{
+    if (!kc_text_valid(text) || strlen(text) > KC_FUNES_CONCEPT_MAX) return 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+        if (*p < ' ' || *p == 0x7f) return 0;
+    return 1;
+}
+
+/**
+ * Observe multiple concepts and recall their shared context atomically.
+ * @param memory Open memory.
+ * @param concepts Ordered conceptual stimuli.
+ * @param count Number of stimuli.
+ * @param visit Optional historical result visitor.
+ * @param userdata Caller state.
+ * @return Funes status.
+ */
+int kc_funes_experience(kc_funes_t *memory, const char *const *concepts,
+    size_t count, kc_funes_visit_fn visit, void *userdata)
+{
+    kc_stimulus_t stimuli[KC_FUNES_EXPERIENCE_MAX] = {0};
+    kc_experience_t experience = {.memory = memory, .stimuli = stimuli};
+    kc_search_t results = {0};
+    kc_changes_t changes = {0};
+    kc_ids_t event_changes = {0};
+    kc_episode_t event = {.times = 1};
+    kc_lock_t lock;
+    kc_funes_config_t config;
+    unsigned int order = 0;
+    size_t selected = 0, bytes = 0;
+    int status;
+
+    if (concepts == NULL || !count || count > KC_FUNES_EXPERIENCE_MAX)
+        return KC_FUNES_EINVAL;
+    for (size_t i = 0; i < count; i++) {
+        char id[KC_ID_SIZE];
+
+        if (!kc_concept_valid(concepts[i])) return KC_FUNES_EINVAL;
+        kc_id(concepts[i], id);
+        size_t j = 0;
+
+        while (j < experience.count && strcmp(stimuli[j].id, id) != 0) j++;
+        if (j < experience.count) {
+            if (strcmp(stimuli[j].text, concepts[i]) != 0) return KC_FUNES_EFORMAT;
+            continue;
+        }
+        stimuli[j].text = concepts[i];
+        memcpy(stimuli[j].id, id, KC_ID_SIZE);
+        memcpy(event.members[j], id, KC_ID_SIZE);
+        experience.count++;
+    }
+    event.count = experience.count;
+    status = kc_begin(memory, &lock);
+    if (status != 0) return status;
+    config = memory->config;
+    memory->config.candidates = config.candidates > KC_EPISODE_BUDGET ?
+        KC_EPISODE_BUDGET : config.candidates;
+    for (size_t i = 0; i < experience.count && status == 0; i++) {
+        kc_stimulus_t *stimulus = &stimuli[i];
+
+        status = kc_vector(stimulus->text, &stimulus->vector, &stimulus->dimension);
+        if (status == 0) status = kc_stimulus_recall(memory, stimulus);
+        if (status == 0) status = kc_experience_episodes(memory, stimulus);
+    }
+    if (status == 0) status = kc_groups(&experience);
+    if (status == 0) status = kc_group_results(&experience, &results);
+    if (status != 0) goto done;
+    for (size_t i = 0; i < results.count; i++) {
+        kc_hit_t *hit = &results.items[i];
+        size_t size = strlen(hit->text) + 1;
+
+        if (!kc_concept_valid(hit->text) || size > KC_FUNES_RECALL_MAX - bytes)
+            continue;
+        if (selected >= config.results || selected >= KC_EPISODE_BUDGET) break;
+        if (selected != i) {
+            kc_hit_t other = results.items[selected];
+
+            results.items[selected] = *hit;
+            *hit = other;
+        }
+        bytes += size;
+        selected++;
+    }
+    if (selected && experience.best.episode.count)
+        status = kc_ids_add(&event_changes, experience.best.episode.id);
+    for (size_t i = 0; i < selected && status == 0; i++) {
+        size_t member = 0;
+
+        while (member < experience.best.count &&
+            strcmp(experience.best.ids[member], results.items[i].id) != 0) member++;
+        if (member == experience.best.count) {
+            status = KC_FUNES_EFORMAT;
+            break;
+        }
+        for (size_t j = 0; j < experience.count && status == 0; j++) {
+            const kc_hit_t *hit = NULL;
+            const char *prior = NULL;
+
+            kc_member_strength(&stimuli[j], &experience.best, member, &hit, &prior);
+            if (prior != NULL) status = kc_ids_add(&event_changes, prior);
+            if (status != 0 || hit == NULL || !*hit->via) continue;
+            status = kc_change_add(&changes, hit->via, hit->id);
+            if (status == 0 && *hit->root)
+                status = kc_change_add(&changes, hit->root, hit->via);
+        }
+    }
+    if (status != 0) goto done;
+    status = kc_space(memory, stimuli[0].dimension, 1);
+    if (status == 0 && kc_embdex_db_meta_set(memory->db, KC_MEMORIES,
+            "space", KC_SPACE_V2) != 0) status = KC_FUNES_ESTORE;
+    if (status == 0) status = kc_learn_order(memory, &order);
+    event.last = order;
+    for (size_t i = 0; i < experience.count && status == 0; i++)
+        status = kc_observe(memory, &stimuli[i], order, &changes);
+    for (size_t i = 0; i < experience.count && status == 0; i++) {
+        for (size_t j = i + 1; j < experience.count && status == 0; j++) {
+            kc_coordinates_t a = {stimuli[i].vector, stimuli[i].dimension, 0};
+            kc_coordinates_t b = {stimuli[j].vector, stimuli[j].dimension, 0};
+
+            if (kc_similarity(&a, &b) < KC_ASSOCIATION_FLOOR) continue;
+            status = kc_change_add(&changes, stimuli[i].id, stimuli[j].id);
+            if (status == 0) status = kc_change_add(&changes, stimuli[j].id, stimuli[i].id);
+        }
+    }
+    if (status == 0) status = kc_apply_changes(memory, &changes);
+    for (size_t i = 0; i < selected && status == 0; i++) {
+        kc_node_t node;
+
+        status = kc_node_read(memory, results.items[i].id, &node, 1);
+        if (status == 0) {
+            node.use = kc_saturate(node.use, 1);
+            status = kc_node_write(memory, results.items[i].id, &node);
+        }
+        free(node.edges);
+    }
+    for (size_t i = 0; i < event_changes.count && status == 0; i++) {
+        kc_episode_t prior;
+
+        status = kc_episode_read(memory, event_changes.ids[i], &prior);
+        if (status == 0) {
+            prior.use = kc_saturate(prior.use, 1);
+            status = kc_episode_write(memory, &prior);
+        }
+    }
+    if (status == 0) status = kc_episode_merge(memory, &event);
+    if (status == 0) status = kc_note_search(memory, selected != 0);
+    if (status == 0 && kc_embdex_db_save(memory->db, memory->path) != 0)
+        status = KC_FUNES_ESTORE;
+    if (status != 0) memory->invalid = 1;
+    else if (visit != NULL)
+        for (size_t i = 0; i < selected; i++) visit(results.items[i].text, userdata);
+done:
+    memory->config = config;
+    for (size_t i = 0; i < experience.count; i++) {
+        kc_emb_free(stimuli[i].vector);
+        kc_search_free(&stimuli[i].search);
+        free(stimuli[i].episodes.items);
+    }
+    kc_search_free(&results);
+    free(changes.items);
+    free(experience.details);
+    free(event_changes.ids);
+    kc_lock_release(&lock);
+    return status > 0 ? KC_FUNES_EFORMAT : status;
+}
+
+/**
+ * Consolidate the journal into one replacement snapshot under the native lock.
+ * @param memory Open memory.
+ * @return Funes status.
+ */
+int kc_funes_sleep(kc_funes_t *memory)
+{
+    kc_lock_t lock;
+    char *dir = NULL, *path = NULL;
+    size_t size;
+    int status = kc_begin(memory, &lock), created = 0;
+
+    if (status != 0) return status;
+    status = kc_space(memory, kc_emb_dimension(), 0);
+    if (status == 1) status = 0;
+    else if (status == 0) {
+        size = strlen(memory->path);
+        if (size > SIZE_MAX - 32) {
+            status = KC_FUNES_ENOMEM;
+            goto done;
+        }
+        dir = malloc(size + 7);
+        path = malloc(size + 16);
+        if (dir == NULL || path == NULL) {
+            status = KC_FUNES_ENOMEM;
+            goto done;
+        }
+        snprintf(dir, size + 7, "%s.sleep", memory->path);
+        snprintf(path, size + 16, "%s/memory", dir);
+#ifdef _WIN32
+        created = CreateDirectoryA(dir, NULL) != 0;
+#else
+        created = mkdir(dir, 0700) == 0;
+#endif
+        if (!created || kc_embdex_db_save(memory->db, path) != 0) status = KC_FUNES_ESTORE;
+        if (status == 0) {
+#ifdef _WIN32
+            if (!MoveFileExA(path, memory->path,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                status = KC_FUNES_ESTORE;
+#else
+            struct stat info;
+
+            if (stat(memory->path, &info) != 0 ||
+                chmod(path, info.st_mode & 0777) != 0 ||
+                rename(path, memory->path) != 0) status = KC_FUNES_ESTORE;
+#endif
+        }
+    }
+done:
+    if (created) {
+        remove(path);
+#ifdef _WIN32
+        RemoveDirectoryA(dir);
+#else
+        rmdir(dir);
+#endif
+    }
+    free(dir);
+    free(path);
+    kc_lock_release(&lock);
     return status;
 }

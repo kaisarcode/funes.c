@@ -1,126 +1,81 @@
 # How memory works
 
-Funes stores text that an agent explicitly chooses to retain.
-It finds related entries from a query, returns their original text,
-and records how they were retrieved. The record of a search can
-change what a later search brings back, even when no new text was
-learned.
+Funes treats a compact concept, not a chunk of arbitrary prose, as its
+unit of memory. One experience can contain multiple concepts that evoke
+a coherent group of previous observations. A concept may also point to
+a document, location, or other source without retaining its full contents.
 
-The analogies below come from experiments on human recall and models
-of that behavior. They explain the design choices. Funes does not use
-a biological model of neurons or synapses, and the cited studies do
-not validate its ranking algorithm.
+Funes is inspired by mechanisms of human memory, not a biological
+simulation. The referenced studies motivate distinct association and
+reinforcement signals; they do not validate the engine's scoring model.
 
-## A cue can lead to another memory
+## Associations
 
-In experiments on free recall, both semantic and temporal proximity
-can affect the order of recall. These are distinct
-relationships, as [Howard and Kahana's recall study](https://www.sciencedirect.com/science/article/pii/S0749596X01927986)
-illustrates.
+Both semantic and temporal proximity affect human recall, as illustrated
+by [Howard and Kahana's recall study](https://www.sciencedirect.com/science/article/pii/S0749596X01927986).
+In Funes, each stimulus activates memories with similar embeddings.
+Other concepts can be evoked by associations rather than by similarity
+to the stimulus.
 
-In Funes, a query acts as a cue: the first pass finds text with similar
-embeddings. Learning can connect the newly learned text with sufficiently
-similar entries in both directions. All direct matches
-can activate their strongest outgoing links. Activation weakens with
-every edge, and each search explores at most two hops. A linked entry
-need not be similar enough to the query to appear as a direct match.
-The original direct similarity ranking and the indirect activation
-compete for a fixed result budget.
+Concepts encountered in one experience form a shared episode, whether
+or not they are linguistically similar. Their order contributes to
+proximity. An experience is not an arbitrary window cut from a document.
 
-When strongly related direct matches are recalled together, their
-shared cue can create or strengthen an association, even if their
-pairwise similarity was not strong enough to connect them at learning
-time. Weak incidental results do not create associations. This lets
-future retrieval reflect contextual experience, rather than relying
-only on an initial similarity graph. It is a bounded computational
-analogy, not a simulation of biological neurons.
+When several stimuli activate the same group, the group can win over
+individually strong matches in different contexts. This makes co-occurrence
+meaningful: the joint cue can evoke a remembered experience even when
+some of its concepts have no direct semantic relationship to the cue.
+Repeated generic cues leave traces too; group selection favors useful
+contextual descriptions rather than mere clusters of cue words.
 
-## Recall changes what is easier to find
+## Exposure, recall, and recency
 
-[Karpicke and Roediger](https://doi.org/10.1126/science.1152408) found
-that repeated retrieval improved delayed recall in a vocabulary-learning
-experiment. In Funes, retrieval has a simpler, specified effect: returning
-an entry increments its use count, and reaching it through an association
-strengthens the edges on the winning path. Shared edges are reinforced
-once per search. The file keeps those updates. An exact `get`
-or `list` does not reinforce anything.
+[Karpicke and Roediger](https://doi.org/10.1126/science.1152408) observed
+an effect of repeated retrieval on delayed recall. Funes applies a
+simple bounded reinforcement signal when a memory or association is
+evoked. Exposure is separate: a repeated observation refreshes its
+observation order, and related experiences reinforce event membership.
 
-A direct match's use count adds a bounded bonus to its similarity score.
-For use count `u`, the fraction of the configured bonus is `u / (1 + u)`.
-The first use makes a larger difference than the hundredth use.
-Learning the exact same text tracks another learning event on the existing
-record rather than creating a duplicate or resetting its original learning
-order. The direct-match boost uses the use count, not the learning count.
+The [temporal-context model](https://www.sciencedirect.com/science/article/pii/S0022249601913884)
+informs the distinction between time and context. Funes applies recency
+relative to the activated neighborhood. Later related experiences
+discount an older observation's recency advantage. Unrelated activity
+does not age that observation. A new concept is not inherently weak
+just because it has not yet been repeated.
 
-## What decays is the recency bonus
+If a file was moved, the old path remains a historical observation.
+Observing the new path creates a new memory. Recovering the older path
+does not establish that the file is still there, or refresh its observation
+order. The caller must verify facts when necessary.
 
-[Howard and Kahana's temporal-context model](https://www.sciencedirect.com/science/article/pii/S0022249601913884)
-addresses human recency and temporal contiguity. Funes borrows the
-distinction between when an item was learned and the context in which
-it is recalled. Its context is the set of direct matches for the current
-query. It does not reconstruct lived experience or implement that
-model.
+No data decays by wall-clock time, and no observation is automatically
+deleted for infrequent recall. Older observations can remain accessible
+through an appropriate cue. See [architecture](architecture.md) for
+the concrete operational contract.
 
-Funes orders eligible direct matches by when they were first learned.
-Each later match contributes to an older match's distance in proportion
-to its similarity to the query. For example, a later match halfway
-between the similarity threshold and the strongest direct match adds
-half a unit of distance. The recency bonus is divided by one plus the
-accumulated distance. A match with no later eligible matches gets the
-full configured bonus. Exact text matches take precedence over ranking boosts.
+## Documents and RAG
 
-For the same set of direct matches, inserting unrelated memories between
-two learning events leaves this calculation unchanged. Indirect matches
-found through links do not contribute either. The recency bonus can
-let a newer entry outrank an older, frequently recalled one without
-removing it. The [regression tests](../src/test.c) cover this after reopening,
-including a fixture with 2,048 unrelated entries and a partially
-related entry whose similarity affects the ranking.
+A document is an explicit source of content. A memory can evoke the
+fact that the document exists and the reason to consult it, without
+copying the entire document into the memory. Funes can supply references
+to a retrieval-augmented generation system, but is not a document
+indexer or generator. It changes its graph and observations through
+ordinary experience.
 
-Nothing weakens just because time passes. There is no wall-clock
-half-life, automatic eviction, or decay of stored use counts or links.
-Recency affects ranking for a particular query; it does not erase
-the underlying text. Removing an entry is a separate operation. See
-[configuration](cli.md#configure-a-memory-file) for the per-file budgets
-and boosts.
+## Scope, copying and sleep
 
-## Where it fits alongside documents and RAG
+Use separate memory files for unrelated domains. A common initial memory
+can be copied to establish independent states that evolve independently.
+An association within a file does not establish that a returned concept
+applies to the current task.
 
-A Markdown file is an explicit, reviewable source. Read the relevant
-document directly when you already know where a project rule or current
-interface is defined. Reading it does not change its contents or
-future lookup behavior.
+Native operations acquire a stable sibling `FILE.lock` before reading
+and modifying the committed file. The empty lock contains no memory
+data. Leave it in place while a process may use the file. Close handles
+and stop operations before copying or replacing a memory file. Older
+non-cooperating writers and external file changes are not coordinated.
 
-[Retrieval-augmented generation](https://arxiv.org/abs/2005.11401) uses
-retrieved material to inform generation. Funes can supply material
-to such a workflow, but it does not generate a response or require a
-document corpus. Its distinctive behavior is in the store: explicit
-learning and recall update the ranking signals and associations that
-future queries use. A returned entry is historical context, not proof
-that a claim is true or still current.
-
-## Copy and maintain a memory
-
-A memory file defines the scope of associative recall. Use separate files
-for projects that should not share memories. A shared initial memory may
-be copied to establish independent states that evolve through their own
-learning and recall. Within a file, an association does not establish
-that a recalled entry applies to the current task.
-
-Native operations on the same memory file automatically wait for one
-another, reload the latest committed state, and save before releasing
-the lock. Search is a writer because it persists recall activity.
-A successful search records a count even on a miss; it does not store
-the query text.
-
-A zero-byte sibling `FILE.lock` provides a stable locking target even
-when Embdex replaces the database during compaction. Leave it in place
-while any Funes process may access the memory. It contains no memory
-data and does not need to be copied. Close all handles and stop active
-operations before copying, moving, or replacing the database. Use a
-consistent filename; direct Embdex writers, older Funes builds without
-locking, and external file changes are not covered by this coordination.
-
-Funes stores memories in one collection named `funes/memory`.
-It rejects files with any other collection or with more than one
-collection and does not change them.
+The optional `funes sleep memory.db` command consolidates the committed
+snapshot and discards redundant journal representation. Identical concept
+and event identities already consolidate during experience. It does not
+edit the meanings, delete forgotten concepts, or require an AI model.

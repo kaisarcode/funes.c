@@ -26,7 +26,9 @@ and SDK to be installed before building.
 ## Run checks and package artifacts
 
 Run the project style validator with `kcs .`. Build the corresponding
-target before invoking its tests:
+target before invoking its tests. Native and Wine test commands compile the
+contract test executable against the already built libraries and CLI, without
+rebuilding the product:
 
 ```sh
 make
@@ -41,3 +43,9 @@ Windows runtime tests use Wine. WebAssembly tests use Node.js.
 On native Linux, `make test valgrind` runs the native suite under
 Valgrind. Use `make dist` to package the native build or `make dist all`
 to package the available builds after `make all`.
+
+Use `make clean` to remove generated build and packaging outputs, including
+those of the dependencies declared by this project and their nested
+dependencies. The source checkouts, pinned revisions, and Git metadata are
+preserved. Cleaning does not access the network. This also removes CMake
+caches that retain an old absolute source path after moving the checkout.

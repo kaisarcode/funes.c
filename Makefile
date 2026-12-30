@@ -59,6 +59,7 @@ endif
 
 define toolchain
 $(1): KC_TOOLCHAIN := $(2)
+KC_TOOLCHAIN_$(1) := $(2)
 endef
 
 define compiler
@@ -111,7 +112,9 @@ $(eval $(call toolchain,android/armv7,-DCMAKE_TOOLCHAIN_FILE="$(ANDROID_TOOLCHAI
 .build/dependencies.mk: manifest.json deps.cmake
 	@$(CMAKE) -DDEPS_METADATA=ON -P deps.cmake
 
+ifneq ($(MAKECMDGOALS),clean)
 include .build/dependencies.mk
+endif
 
 deps:
 	@$(CMAKE) $(if $(filter deps,$(MAKECMDGOALS)),-DDEPS_VERBOSE=ON) -P deps.cmake
@@ -174,6 +177,7 @@ ifneq ($(filter wasm,$(MAKECMDGOALS)),)
 test:
 	@test -f bin/wasm/wasm32/libfunes.wasm || \
 		{ printf "funes: missing WASM artifacts; run make wasm/wasm32 first\n" >&2; exit 1; }
+	@printf '==> funes tests wasm/wasm32\n'
 	@$(WASM_NODE) src/test-wasm.mjs
 else
 test:
@@ -181,19 +185,24 @@ test:
 		{ [ -z "$(filter linux/%,$(TEST_TARGET))" ] || [ -n "$(TEST_RUNNER)" ]; }; then \
 		printf 'funes: Valgrind requires native Linux tests\n' >&2; exit 1; \
 	fi
-	@test -x ".build/$(TEST_TARGET)/funes-test$(TEST_EXT)" && \
+	@test -f "bin/$(TEST_TARGET)/libfunes.a" && \
 		test -x "bin/$(TEST_TARGET)/funes$(TEST_EXT)" || \
-		{ printf 'funes: missing test artifacts; run make %s first\n' "$(TEST_TARGET)" >&2; exit 1; }
-	@set -e; scratch=$$(mktemp -d ".build/$(TEST_TARGET)/probe.XXXXXX"); \
+		{ printf 'funes: missing native artifacts; run make %s first\n' "$(TEST_TARGET)" >&2; exit 1; }
+	@printf '==> funes tests %s\n' "$(TEST_TARGET)"
+	@$(CMAKE) -S . -B ".build/test/$(TEST_TARGET)" -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release -DKC_TARGET="$(TEST_TARGET)" \
+		-DKC_TEST_ONLY=ON $(KC_TOOLCHAIN_$(TEST_TARGET)) >/dev/null
+	@$(CMAKE) --build ".build/test/$(TEST_TARGET)" --target funes_test
+	@set -e; scratch=$$(mktemp -d ".build/test/$(TEST_TARGET)/probe.XXXXXX"); \
 		trap 'rm -rf "$$scratch"' EXIT; \
 		if [ -n "$(filter valgrind,$(MAKECMDGOALS))" ]; then \
 			command -v "$(VALGRIND)" >/dev/null || \
 				{ printf 'funes: Valgrind unavailable\n' >&2; exit 1; }; \
-			logs=$$(mktemp -d "$$PWD/.build/$(TEST_TARGET)/valgrind.XXXXXX"); \
+			logs=$$(mktemp -d "$$PWD/.build/test/$(TEST_TARGET)/valgrind.XXXXXX"); \
 			result=0; \
 			(cd "bin/$(TEST_TARGET)" && "$(VALGRIND)" $(VALGRIND_FLAGS) \
 				--log-file="$$logs/%p.log" \
-				"../../../.build/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
+				"../../../.build/test/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
 				"../../../$$scratch/memory.db") || result=$$?; \
 			if grep -l 'ERROR SUMMARY: [1-9][0-9]* errors' "$$logs"/*.log; then \
 				grep -E 'Command:|ERROR SUMMARY:' "$$logs"/*.log >&2; result=99; \
@@ -201,12 +210,12 @@ test:
 			printf 'Valgrind logs: %s\n' "$$logs"; exit "$$result"; \
 		elif [ -n "$(TEST_RUNNER)" ]; then \
 			(cd "bin/$(TEST_TARGET)" && $(TEST_RUNNER) \
-				"../../../.build/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
+				"../../../.build/test/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
 				"../../../$$scratch/memory.db") 2>"$$scratch/wine.log" || \
 			{ result=$$?; cat "$$scratch/wine.log" >&2; exit "$$result"; }; \
 		else \
 			(cd "bin/$(TEST_TARGET)" && \
-				"../../../.build/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
+				"../../../.build/test/$(TEST_TARGET)/funes-test$(TEST_EXT)" \
 				"../../../$$scratch/memory.db"); \
 		fi
 
@@ -248,5 +257,6 @@ pack:
 	@printf 'OK dist/funes-%s.zip\n' "$(subst /,-,$(TARGET))"
 
 clean:
+	@$(CMAKE) -DDEPS_CLEAN=ON -P deps.cmake
 	@rm -rf .build bin dist
 	@printf 'OK clean\n'

@@ -27,6 +27,9 @@ extern "C" {
 #define KC_FUNES_ENOMEM -5
 #define KC_FUNES_EEMBED -6
 #define KC_FUNES_TEXT_MAX 8192
+#define KC_FUNES_CONCEPT_MAX 1024
+#define KC_FUNES_EXPERIENCE_MAX 12
+#define KC_FUNES_RECALL_MAX 4096
 
 typedef struct kc_funes kc_funes_t;
 typedef struct {
@@ -70,6 +73,25 @@ const char *kc_funes_version(void);
  * @return Funes status.
  */
 int kc_funes_open(kc_funes_t **out, const char *path);
+
+/**
+ * Experience related concepts and evoke a coherent group of earlier memories.
+ * @param memory Open memory.
+ * @param concepts Ordered compact UTF-8 concepts.
+ * @param count Number of concepts, from one to KC_FUNES_EXPERIENCE_MAX.
+ * @param visit Optional visitor delivering prior memories after commit.
+ * @param userdata Caller state; must not access the same memory from a visitor.
+ * @return Funes status. A miss is successful and records the experience.
+ */
+int kc_funes_experience(kc_funes_t *memory, const char *const *concepts,
+    size_t count, kc_funes_visit_fn visit, void *userdata);
+
+/**
+ * Consolidate the committed memory into a compact snapshot.
+ * @param memory Open memory.
+ * @return Funes status.
+ */
+int kc_funes_sleep(kc_funes_t *memory);
 
 /**
  * Persist the input as a memory without returning historical results.

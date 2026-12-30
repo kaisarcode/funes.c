@@ -52,6 +52,59 @@ endfunction()
 kc_verify_pin("${KC_EMBDEX_DIR}" "${KC_EMBDEX_REF}" Embdex)
 kc_verify_pin("${KC_LIBEMB_DIR}" "${KC_LIBEMB_REF}" libemb)
 
+option(KC_TEST_ONLY "Build native contract tests against packaged artifacts" OFF)
+if(KC_TEST_ONLY)
+    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        message(FATAL_ERROR "The native C test runner requires a native CLI target")
+    endif()
+    if(WIN32)
+        set(KC_TEST_EXT dll)
+    elseif(APPLE)
+        set(KC_TEST_EXT dylib)
+    else()
+        set(KC_TEST_EXT so)
+    endif()
+    if(NOT EXISTS "${KC_BIN}/libfunes.a" OR
+        NOT EXISTS "${KC_BIN}/funes${CMAKE_EXECUTABLE_SUFFIX}")
+        message(FATAL_ERROR "Missing Funes artifacts; build the target first")
+    endif()
+    add_library(funes_test_static STATIC IMPORTED)
+    set_target_properties(funes_test_static PROPERTIES
+        IMPORTED_LOCATION "${KC_BIN}/libfunes.a")
+    set(KC_TEST_DEPS "")
+    foreach(dep embdex emb)
+        set(shared "${KC_BIN}/lib${dep}.${KC_TEST_EXT}")
+        if(NOT EXISTS "${shared}")
+            message(FATAL_ERROR "Missing test dependency: ${shared}")
+        endif()
+        add_library(funes_test_${dep} SHARED IMPORTED)
+        set_target_properties(funes_test_${dep} PROPERTIES IMPORTED_LOCATION "${shared}")
+        if(WIN32)
+            if(NOT EXISTS "${KC_BIN}/lib${dep}.dll.a")
+                message(FATAL_ERROR "Missing import library: lib${dep}.dll.a")
+            endif()
+            set_target_properties(funes_test_${dep} PROPERTIES
+                IMPORTED_IMPLIB "${KC_BIN}/lib${dep}.dll.a")
+        elseif(NOT APPLE)
+            set_target_properties(funes_test_${dep} PROPERTIES IMPORTED_NO_SONAME ON)
+        endif()
+        list(APPEND KC_TEST_DEPS funes_test_${dep})
+    endforeach()
+    add_executable(funes_test src/test.c)
+    set_target_properties(funes_test PROPERTIES
+        OUTPUT_NAME funes-test RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        BUILD_RPATH "${KC_BIN}")
+    target_link_libraries(funes_test PRIVATE funes_test_static ${KC_TEST_DEPS} m)
+    target_include_directories(funes_test PRIVATE src "${KC_EMBDEX_DIR}/src"
+        "${KC_LIBEMB_DIR}/src" "${KC_EMBDEX_DIR}/lib/kaisarcode/libhnsw.c/src")
+    target_compile_options(funes_test PRIVATE -O2 -Wall -Wextra -Werror)
+    target_compile_definitions(funes_test PRIVATE
+        "KC_FUNES_VERSION=\"${KC_VERSION}\""
+        "KC_FUNES_EMB_REF=\"${KC_LIBEMB_REF}\""
+        "KC_FUNES_EMB_VERSION=\"${KC_LIBEMB_VERSION}\"")
+    return()
+endif()
+
 macro(kc_bundle dir name)
     if(NOT EXISTS "${dir}/${name}")
         message(FATAL_ERROR "Missing ${KC_TARGET} artifact: ${dir}/${name}")
@@ -131,7 +184,7 @@ if(EMSCRIPTEN)
         -sALLOW_TABLE_GROWTH=1 -sFORCE_FILESYSTEM=1
         -sINITIAL_MEMORY=268435456 -sSTACK_SIZE=4194304
         -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,addFunction,removeFunction,FS
-        -sEXPORTED_FUNCTIONS=_kc_funes_version,_kc_funes_open,_kc_funes_get_config,_kc_funes_set_config,_kc_funes_learn,_kc_funes_search,_kc_funes_get,_kc_funes_list,_kc_funes_revise,_kc_funes_forget,_kc_funes_close,_malloc,_free)
+        -sEXPORTED_FUNCTIONS=_kc_funes_experience,_kc_funes_sleep,_kc_funes_version,_kc_funes_open,_kc_funes_get_config,_kc_funes_set_config,_kc_funes_learn,_kc_funes_search,_kc_funes_get,_kc_funes_list,_kc_funes_revise,_kc_funes_forget,_kc_funes_close,_malloc,_free)
     list(APPEND KC_COMPONENTS funes_wasm)
     list(APPEND KC_PACKAGE_FILES libfunes.mjs libfunes.wasm)
 elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -153,11 +206,7 @@ elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         list(APPEND KC_PACKAGE_FILES libfunes.dll.a)
     endif()
 
-    add_executable(funes_test src/test.c)
-    set_target_properties(funes_test PROPERTIES
-        OUTPUT_NAME funes-test RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-    target_link_libraries(funes_test PRIVATE funes_static m)
-    list(APPEND KC_COMPONENTS funes_shared funes_cli funes_test)
+    list(APPEND KC_COMPONENTS funes_shared funes_cli)
 endif()
 
 foreach(component IN LISTS KC_COMPONENTS)

@@ -966,8 +966,8 @@ static int kc_surface_test(const char *path)
     ok = fgets(line, sizeof(line), stream) != NULL &&
             strstr(line, "\"id\":1") && strstr(line, "\"protocolVersion\"") &&
         fgets(line, sizeof(line), stream) != NULL &&
-            strstr(line, "\"id\":2") && strstr(line, "\"name\":\"search\"") &&
-            strstr(line, "\"name\":\"learn\"") &&
+            strstr(line, "\"id\":2") && strstr(line, "\"name\":\"experience\"") &&
+            strstr(line, "\"name\":\"sleep\"") &&
         fgets(line, sizeof(line), stream) != NULL &&
             strstr(line, "\"id\":3") && strstr(line, KC_BRANCH) &&
         fgets(line, sizeof(line), stream) != NULL &&
@@ -1056,8 +1056,7 @@ static int kc_crud_surface(const char *path)
     if (stream == NULL) return 0;
     ok = fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":1") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":2") &&
-            strstr(line, "\"name\":\"get\"") && strstr(line, "\"name\":\"list\"") &&
-            strstr(line, "\"name\":\"revise\"") && strstr(line, "\"name\":\"forget\"") &&
+            strstr(line, "\"name\":\"experience\"") && strstr(line, "\"name\":\"sleep\"") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":3") &&
             strstr(line, "\"text\":\"The record is blue.\"") &&
         fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":4") &&
@@ -1112,7 +1111,11 @@ static int kc_child_start(const char *path, const char *command, const char *tex
     startup.hStdInput = silent;
     startup.hStdOutput = silent;
     startup.hStdError = silent;
-    snprintf(args, sizeof(args), KC_TEST_CLI " %s %s \"%s\"%s%s%s",
+    if (command == NULL)
+        snprintf(args, sizeof(args), KC_TEST_CLI " %s \"%s\"%s%s%s",
+            path, text, extra == NULL ? "" : " \"",
+            extra == NULL ? "" : extra, extra == NULL ? "" : "\"");
+    else snprintf(args, sizeof(args), KC_TEST_CLI " %s %s \"%s\"%s%s%s",
         command, path, text, extra == NULL ? "" : " \"",
         extra == NULL ? "" : extra, extra == NULL ? "" : "\"");
     ok = CreateProcessA(NULL, args, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process);
@@ -1131,7 +1134,9 @@ static int kc_child_start(const char *path, const char *command, const char *tex
         if (silent < 0 || dup2(silent, STDOUT_FILENO) < 0 ||
             dup2(silent, STDERR_FILENO) < 0) _exit(127);
         if (silent > STDERR_FILENO) close(silent);
-        execl(KC_TEST_CLI, KC_TEST_CLI, command, path, text, extra, (char *)NULL);
+        if (command == NULL)
+            execl(KC_TEST_CLI, KC_TEST_CLI, path, text, extra, (char *)NULL);
+        else execl(KC_TEST_CLI, KC_TEST_CLI, command, path, text, extra, (char *)NULL);
         _exit(127);
     }
     *child = pid;
@@ -1282,10 +1287,8 @@ static int kc_init_test(const char *path)
         !strstr(prompt, "Adopt this workflow silently.") ||
         !strstr(prompt, "Do not quote, retell, or summarize it") ||
         !strstr(prompt, "request, acknowledge briefly and wait.") ||
-        !strstr(prompt, "funes search FILE QUERY") ||
-        !strstr(prompt, "funes learn FILE TEXT") ||
-        !strstr(prompt, "funes revise FILE TEXT REPLACEMENT") ||
-        !strstr(prompt, "funes forget FILE TEXT") ||
+        !strstr(prompt, "funes FILE CONCEPT [CONCEPT ...]") ||
+        strstr(prompt, "funes search FILE QUERY") || strstr(prompt, "funes learn FILE TEXT") ||
         strstr(prompt, "orchestrator.db")) return 0;
     snprintf(cmd, sizeof(cmd), KC_TEST_CLI " init %s" KC_TEST_OUTPUT, db);
     if (system(cmd) <= 0) return 0;
@@ -1293,6 +1296,381 @@ static int kc_init_test(const char *path)
     if (stream == NULL) return 1;
     fclose(stream);
     return 0;
+}
+
+/**
+ * Check repeated episodes, dissimilar concepts, and isolated joint groups.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_test(const char *path)
+{
+    const char *nimbo[] = {"Nimbo", "Deployments", "Vera Salcedo approves Nimbo releases",
+        "The release window is Wednesday at 14:37", "Staging is Aguamarina"};
+    const char *duna[] = {"Duna", "Deployments", "Duna interface is coral",
+        "Duna deploys on Mondays"};
+    const char *cue[] = {"Nimbo", "Deployments"};
+    const char *other[] = {"Duna", "Deployments"};
+    const char *bad[] = {"invalid batch observation", "line\nbreak"};
+    const char *duplicate[] = {"Repeated observation", "Repeated observation"};
+    char file[1024], separate[1024], key[64], members[81] = {0}, id[17];
+    kc_funes_t *memory = NULL, *isolated = NULL;
+    kc_embdex_db_t *raw = NULL;
+    kc_probe_t probe = {.wanted = nimbo[2], .also = nimbo[4]};
+    const char *meta = NULL;
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.experience", path);
+    snprintf(separate, sizeof(separate), "%s.independent", path);
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, nimbo, 5, kc_capture, &probe) != 0 ||
+        probe.count != 0 || kc_funes_experience(memory, duna, 4, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, nimbo, 5, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, duplicate, 2, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, bad, 2, NULL, NULL) != KC_FUNES_EINVAL ||
+        kc_funes_get(memory, bad[0], NULL, NULL) != KC_FUNES_NOT_FOUND) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, cue, 2, kc_capture, &probe) != 0 ||
+        !probe.found || !probe.found_also || probe.count != 3) goto done;
+    probe = (kc_probe_t){.wanted = duna[2], .also = duna[3]};
+    if (kc_funes_experience(memory, other, 2, kc_capture, &probe) != 0 ||
+        !probe.found || !probe.found_also || probe.count != 2) goto done;
+    for (size_t i = 0; i < 5; i++) {
+        kc_fixture_id(nimbo[i], id);
+        memcpy(members + 16 * i, id, 16);
+    }
+    kc_fixture_id(members, id);
+    snprintf(key, sizeof(key), "event:%s", id);
+    if (kc_embdex_db_open_file(&raw, file) != 0 ||
+        kc_embdex_db_meta_get(raw, "funes/memory", key, &meta) != 0 ||
+        meta == NULL || strncmp(meta, "{\"n\":2,", 7) != 0) goto done;
+    kc_fixture_id(duplicate[0], id);
+    if (kc_embdex_db_meta_get(raw, "funes/memory", id, &meta) != 0 ||
+        meta == NULL || strncmp(meta, "{\"n\":1,", 7) != 0) goto done;
+    kc_embdex_db_close(raw);
+    raw = NULL;
+    if (kc_funes_sleep(memory) != 0 ||
+        kc_funes_open(&isolated, separate) != 0) goto done;
+    probe = (kc_probe_t){.wanted = nimbo[2], .also = nimbo[4]};
+    if (kc_funes_experience(isolated, cue, 2, kc_capture, &probe) != 0 ||
+        probe.count != 0 ||
+        kc_funes_experience(memory, cue, 2, kc_capture, &probe) != 0 ||
+        !probe.found || !probe.found_also || probe.count != 3) goto done;
+    if (kc_funes_forget(memory, nimbo[2]) != 0 ||
+        kc_funes_get(memory, nimbo[2], NULL, NULL) != KC_FUNES_NOT_FOUND) goto done;
+    probe = (kc_probe_t){.wanted = nimbo[2], .also = nimbo[4]};
+    if (kc_funes_experience(memory, cue, 2, kc_capture, &probe) != 0 ||
+        probe.found || !probe.found_also) goto done;
+    ok = 1;
+done:
+    kc_embdex_db_close(raw);
+    kc_funes_close(memory);
+    kc_funes_close(isolated);
+    return ok;
+}
+
+/**
+ * Test joint recall against independently similar distractors.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_fixture(const char *path)
+{
+    const char *group[] = {"Unix permission bitmap", "Jasmine tea infusion",
+        "The token is a violet pebble", "The route is called Aurora"};
+    const char *cues[] = {group[0], group[1]};
+    const char *distractors[] = {"An independent permissions memory",
+        "An independent tea memory"};
+    kc_funes_t *memory = NULL;
+    kc_embdex_db_t *raw = NULL;
+    float *a = NULL, *b = NULL, *opposite = NULL;
+    size_t dim = 0, other_dim = 0;
+    char file[1024];
+    kc_probe_t probe = {.wanted = group[2], .also = group[3]};
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.joint-fixture", path);
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, group, 4, NULL, NULL) != 0) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    if (kc_emb_embed(cues[0], &a, &dim) != 0 || !dim ||
+        kc_emb_embed(cues[1], &b, &other_dim) != 0 || dim != other_dim) goto done;
+    opposite = malloc(dim * sizeof(*opposite));
+    if (opposite == NULL) goto done;
+    for (size_t i = 0; i < dim; i++) opposite[i] = -(a[i] + b[i]);
+    if (kc_embdex_db_open_file(&raw, file) != 0 ||
+        !kc_seed(raw, group[0], a, 1) || !kc_seed(raw, group[1], b, 1) ||
+        !kc_seed(raw, group[2], opposite, 1) || !kc_seed(raw, group[3], opposite, 1) ||
+        !kc_seed(raw, distractors[0], a, 2) || !kc_seed(raw, distractors[1], b, 3) ||
+        kc_embdex_db_meta_set(raw, "funes/memory", "learn-order", "{\"n\":3}") != 0 ||
+        kc_embdex_db_save(raw, file) != 0) goto done;
+    kc_embdex_db_close(raw);
+    raw = NULL;
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, cues, 2, kc_capture, &probe) != 0 ||
+        !probe.found || !probe.found_also || probe.count != 2) goto done;
+    ok = 1;
+done:
+    kc_embdex_db_close(raw);
+    kc_funes_close(memory);
+    kc_emb_free(a);
+    kc_emb_free(b);
+    free(opposite);
+    return ok;
+}
+
+/**
+ * Replay generic stimuli that previously eclipsed the original observations.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_context_test(const char *path)
+{
+    const char *nimbo[] = {"Nimbo", "ventana de publicación miércoles 14:37",
+        "responsable de autorizar releases Vera Salcedo", "entorno de homologación Aguamarina"};
+    const char *duna[] = {"Duna", "despliegues los lunes", "color de interfaz coral"};
+    const char *cues[][5] = {
+        {"Nimbo", "deploy", "release", "coordinación", "publicación"},
+        {"Nimbo", "viernes", "ventana", "release", "autorización"},
+        {"Nimbo", "homologación", "Aguamarina", "proceso", "pasos"},
+        {"Nimbo", "entrega", "pruebas", "release", NULL}
+    };
+    const char *other[] = {"Duna", "despliegues"};
+    char file[1024];
+    kc_funes_t *memory = NULL;
+    kc_probe_t probe;
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.episodic-context", path);
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, nimbo, 4, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, duna, 3, NULL, NULL) != 0) goto done;
+    for (size_t i = 0; i < 4; i++) {
+        probe = (kc_probe_t){.wanted = nimbo[2], .also = nimbo[3]};
+        if (kc_funes_experience(memory, cues[i], i == 3 ? 4 : 5, kc_capture, &probe) != 0 ||
+            !probe.found || !probe.found_also || probe.count != 3) goto done;
+    }
+    probe = (kc_probe_t){.wanted = duna[1], .also = duna[2]};
+    if (kc_funes_experience(memory, other, 2, kc_capture, &probe) != 0 ||
+        !probe.found || !probe.found_also || probe.count != 2 ||
+        kc_funes_search(memory, "Duna", NULL, NULL) != KC_FUNES_EINVAL ||
+        kc_funes_learn(memory, "Do not use legacy storage") != KC_FUNES_EINVAL)
+        goto done;
+    ok = 1;
+done:
+    kc_funes_close(memory);
+    return ok;
+}
+
+/**
+ * Copy a closed memory fixture to establish an independent state.
+ * @param source Committed database path.
+ * @param target Fresh fixture path.
+ * @return Nonzero on success.
+ */
+static int kc_copy_fixture(const char *source, const char *target)
+{
+    unsigned char buffer[4096];
+    FILE *from = fopen(source, "rb"), *to = NULL;
+    size_t n;
+    int ok = 0;
+
+    if (from == NULL) return 0;
+    to = fopen(target, "wb");
+    if (to != NULL) {
+        ok = 1;
+        while ((n = fread(buffer, 1, sizeof(buffer), from)) != 0) {
+            if (fwrite(buffer, 1, n, to) != n) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ferror(from)) ok = 0;
+        if (fclose(to) != 0) ok = 0;
+    }
+    fclose(from);
+    return ok;
+}
+
+/**
+ * Verify input bounds, failed output atomicity, and independent cloned states.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_bounds(const char *path)
+{
+    char file[1024], clone[1024], missing[1024], large[KC_FUNES_CONCEPT_MAX + 2];
+    const char *concepts[] = {"Shared base concept", "Independent seed"};
+    const char *cue[] = {"Shared base concept"};
+    const char *only[] = {"Clone-only fact"};
+    const char *invalid[] = {"Rejected observation", large};
+    kc_funes_t *memory = NULL, *other = NULL, *failure = NULL;
+    kc_probe_t probe = {.wanted = concepts[1]};
+    int ok = 0;
+
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = 0;
+    snprintf(file, sizeof(file), "%s.base", path);
+    snprintf(clone, sizeof(clone), "%s.clone", path);
+    snprintf(missing, sizeof(missing), "%s.missing/memory", path);
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_experience(memory, concepts, 2, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, invalid, 2, kc_capture, &probe) != KC_FUNES_EINVAL ||
+        probe.count != 0 || kc_funes_get(memory, invalid[0], NULL, NULL) != KC_FUNES_NOT_FOUND ||
+        kc_funes_sleep(memory) != 0) goto done;
+    kc_funes_close(memory);
+    memory = NULL;
+    if (!kc_copy_fixture(file, clone) || kc_funes_open(&memory, file) != 0 ||
+        kc_funes_open(&other, clone) != 0 ||
+        kc_funes_experience(other, cue, 1, kc_capture, &probe) != 0 ||
+        !probe.found || kc_funes_experience(other, only, 1, NULL, NULL) != 0 ||
+        kc_funes_get(memory, only[0], NULL, NULL) != KC_FUNES_NOT_FOUND ||
+        kc_funes_open(&failure, missing) != 0) goto done;
+    probe = (kc_probe_t){.wanted = concepts[1]};
+    if (kc_funes_experience(failure, concepts, 2, kc_capture, &probe) >= 0 ||
+        probe.count != 0) goto done;
+    ok = 1;
+done:
+    kc_funes_close(memory);
+    kc_funes_close(other);
+    kc_funes_close(failure);
+    return ok;
+}
+
+/**
+ * Verify newer observations outrank reinforced old locations without rewriting.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_recency_test(const char *path)
+{
+    const char *older[] = {"test.md is at /home/bob/test.md"};
+    const char *newer[] = {"test.md is at /home/bob/archive/test.md"};
+    const char *cue[] = {"test.md"};
+    char file[1024];
+    kc_funes_t *memory = NULL;
+    kc_probe_t probe = {.wanted = newer[0], .also = older[0]};
+    int ok = 0;
+
+    snprintf(file, sizeof(file), "%s.observations", path);
+    if (kc_funes_open(&memory, file) != 0 ||
+        kc_funes_learn(memory, older[0]) != 0) goto done;
+    for (size_t i = 0; i < 15; i++)
+        if (kc_funes_experience(memory, cue, 1, NULL, NULL) != 0) goto done;
+    if (kc_funes_experience(memory, newer, 1, NULL, NULL) != 0 ||
+        kc_funes_experience(memory, cue, 1, kc_capture, &probe) != 0 ||
+        !probe.wanted_first || !probe.found_also ||
+        kc_funes_get(memory, older[0], NULL, NULL) != 0 ||
+        kc_funes_get(memory, newer[0], NULL, NULL) != 0 ||
+        kc_funes_revise(memory, newer[0], "different path") != KC_FUNES_EINVAL)
+        goto done;
+    ok = 1;
+done:
+    kc_funes_close(memory);
+    return ok;
+}
+
+/**
+ * Validate overlapping two-concept CLI experiences.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_concurrent(const char *path)
+{
+    const char *names[] = {"First different episode", "Second different episode",
+        "Third different episode", "Fourth different episode", "Fifth different episode"};
+    const char *shared = "Shared episode cue";
+    char file[1024], key[64], id[17], members[33], event[17];
+    kc_child_t children[5];
+    kc_funes_t *memory = NULL;
+    kc_embdex_db_t *raw = NULL;
+    const char *meta = NULL;
+    size_t started = 0, count = 0;
+    int ok;
+
+    snprintf(file, sizeof(file), "%s.experiences", path);
+    while (started < 5 && kc_child_start(file, NULL, shared, names[started],
+            &children[started])) started++;
+    ok = started == 5;
+    for (size_t i = 0; i < started; i++)
+        if (!kc_child_wait(children[i])) ok = 0;
+    if (!ok || kc_funes_open(&memory, file) != 0 ||
+        kc_funes_list(memory, 0, SIZE_MAX, kc_count_text, &count) != 0 ||
+        count != 6 || kc_embdex_db_open_file(&raw, file) != 0) {
+        ok = 0;
+        goto done;
+    }
+    kc_fixture_id(shared, id);
+    snprintf(key, sizeof(key), "member:%s", id);
+    if (kc_embdex_db_meta_get(raw, "funes/memory", key, &meta) != 0 ||
+        meta == NULL) {
+        ok = 0;
+        goto done;
+    }
+    memcpy(members, id, 16);
+    for (size_t i = 0; i < 5; i++) {
+        kc_fixture_id(names[i], id);
+        memcpy(members + 16, id, 17);
+        kc_fixture_id(members, event);
+        if (strstr(meta, event) == NULL ||
+            kc_funes_get(memory, names[i], NULL, NULL) != 0) ok = 0;
+    }
+done:
+    kc_embdex_db_close(raw);
+    kc_funes_close(memory);
+    return ok;
+}
+
+/**
+ * Verify the new experience CLI and MCP surface, including silent misses.
+ * @param path Disposable fixture base.
+ * @return Nonzero on success.
+ */
+static int kc_experience_surface(const char *path)
+{
+    char db[1024], input[1024], output[1024], cmd[3200], line[4096];
+    FILE *stream;
+    int ok;
+
+    snprintf(db, sizeof(db), "%s.surface-experience", path);
+    snprintf(input, sizeof(input), "%s.experience-request", path);
+    snprintf(output, sizeof(output), "%s.experience-response", path);
+    snprintf(cmd, sizeof(cmd), KC_TEST_CLI " %s \"music cue\" \"violet pebble\" > %s",
+        db, output);
+    if (system(cmd) != 0) return 0;
+    stream = fopen(output, "rb");
+    if (stream == NULL) return 0;
+    ok = fgetc(stream) == EOF && feof(stream);
+    fclose(stream);
+    if (!ok) return 0;
+    stream = fopen(input, "wb");
+    if (stream == NULL) return 0;
+    fputs("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+        "\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"experience\",\"arguments\":{\"concepts\":[\"music cue\"]}}}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"sleep\",\"arguments\":{}}}\n", stream);
+    if (fclose(stream) != 0) return 0;
+    snprintf(cmd, sizeof(cmd), KC_TEST_CLI " mcp %s < %s > %s", db, input, output);
+    if (system(cmd) != 0) return 0;
+    stream = fopen(output, "rb");
+    if (stream == NULL) return 0;
+    ok = fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":1") &&
+        fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":2") &&
+        strstr(line, "\"name\":\"experience\"") && strstr(line, "\"name\":\"sleep\"") &&
+        !strstr(line, "\"name\":\"search\"") && !strstr(line, "\"name\":\"learn\"") &&
+        fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":3") &&
+        strstr(line, "violet pebble") &&
+        fgets(line, sizeof(line), stream) != NULL && strstr(line, "\"id\":4") &&
+        strstr(line, "\"isError\":false") && fgets(line, sizeof(line), stream) == NULL;
+    fclose(stream);
+    return ok;
 }
 
 /**
@@ -1329,8 +1707,15 @@ int main(int argc, char **argv)
     int surface = kc_surface_test(argv[1]) && kc_crud_surface(argv[1]);
     int crud = kc_crud_test(argv[1]);
     int concurrent = kc_concurrent_test(argv[1]);
+    int experience = kc_experience_test(argv[1]) && kc_experience_fixture(argv[1]);
+    int context = kc_experience_context_test(argv[1]);
+    int bounds = kc_experience_bounds(argv[1]);
+    int observed = kc_experience_recency_test(argv[1]);
+    int parallel = kc_experience_concurrent(argv[1]);
+    int experience_surface = kc_experience_surface(argv[1]);
     int failed = !version + !help + !memory + !failure + !surface + !crud + !activation +
-        !concurrent;
+        !concurrent + !experience + !observed + !parallel + !experience_surface + !bounds +
+        !context;
 
     printf("[%s] library: version matches manifest\n", version ? "PASS" : "FAIL");
     printf("[%s] CLI: help, startup prompt and invalid arguments\n",
@@ -1347,6 +1732,18 @@ int main(int argc, char **argv)
         activation ? "PASS" : "FAIL");
     printf("[%s] memory: concurrent CLI writes, settings and stale handles\n",
         concurrent ? "PASS" : "FAIL");
-    printf("8 tests run, %d failed\n", failed);
+    printf("[%s] experience: joint episodes, deduplication, isolation and sleep\n",
+        experience ? "PASS" : "FAIL");
+    printf("[%s] experience: latest observation and historical state\n",
+        observed ? "PASS" : "FAIL");
+    printf("[%s] experience: parallel multi-concept CLI commits\n",
+        parallel ? "PASS" : "FAIL");
+    printf("[%s] experience: natural CLI and MCP surface\n",
+        experience_surface ? "PASS" : "FAIL");
+    printf("[%s] experience: bounds, failed commits and cloned memory states\n",
+        bounds ? "PASS" : "FAIL");
+    printf("[%s] experience: evocation survives repeated superficial cues\n",
+        context ? "PASS" : "FAIL");
+    printf("14 tests run, %d failed\n", failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
