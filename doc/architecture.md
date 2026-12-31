@@ -133,8 +133,8 @@ instances sharing persistent backing storage.
 Validate inputs before writing. Failed mutations invalidate the
 affected handle; reopen it. Do not blindly retry an uncertain save.
 Exact administrative removal repairs incident semantic edges and
-episode memberships while retaining other observations. The legacy
-Exact lookup and listing remain available for administrative inspection.
+episode memberships while retaining other observations. Exact lookup
+and listing remain available for administrative inspection.
 Legacy learning, search and replacement functions remain callable on
 unmigrated files only, for compatibility during migration; they are
 not permitted to change an experience-schema memory.

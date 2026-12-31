@@ -50,8 +50,9 @@ rejects an observation belonging to an episode.
 The earlier `learn` and `search` entry points are retained for clients
 migrating to the experience contract but are not advertised as ordinary
 commands or MCP tools. Learning, searching and replacement through
-those old operations are rejected once a file has recorded an experience. An earlier `funes init` integration now prints
-the concise experience workflow.
+those old operations are rejected once a file has recorded an experience.
+The earlier `funes init` integration now prints the concise experience
+workflow.
 
 ## Configure a memory file
 

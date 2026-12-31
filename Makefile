@@ -252,7 +252,7 @@ pack:
 			mkdir -p "$$out/licenses/$$dep"; \
 			cp "$$source/LICENSE" "$$source/COPYING" "$$out/licenses/$$dep/"; \
 		done; \
-		(cd "$$package" && zip -qr funes.zip funes); \
+		(cd "$$package" && zip -0qr funes.zip funes); \
 		mv "$$package/funes.zip" "dist/funes-$(subst /,-,$(TARGET)).zip"
 	@printf 'OK dist/funes-%s.zip\n' "$(subst /,-,$(TARGET))"
 

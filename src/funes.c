@@ -32,6 +32,7 @@ static void kc_help(void)
     puts("Usage:\n"
         "  funes <memory> <concept> [<concept> ...]\n"
         "  funes sleep <memory>\n"
+        "  funes mcp <memory>\n"
         "  funes -h, --help\n"
         "  funes -v, --version\n\n"
         "Commands:\n"

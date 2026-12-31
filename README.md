@@ -15,15 +15,24 @@ by Jorge Luis Borges.
 
 ## Quick start
 
-From a source checkout, run `make` to build for your machine. The first
-build fetches the dependencies listed in `manifest.json`. The example
-below uses the Linux x86-64 binary; for other systems, see
-[Build and test](doc/build.md).
+Download a compatible package from [releases](https://github.com/kaisarcode/funes.c/releases).
+Extract the archive and open a terminal in its `funes/` directory.
+The CLI uses the libraries included in the package; it does not require
+an LLM service, agent framework, or account.
+
+Alternatively, build from the source checkout. The first build fetches
+the exact dependencies declared in `manifest.json`. On Linux x86-64:
 
 ```sh
 make
-./bin/linux/x86_64/funes memory.db "Funes validation" "Wine" "KCS" "Builds are in bin/"
-./bin/linux/x86_64/funes memory.db "Funes validation" "Wine"
+cd bin/linux/x86_64
+```
+
+Run the following commands using either the extracted or built executable:
+
+```sh
+./funes memory.db "Funes validation" "Wine" "KCS" "Builds are in bin/"
+./funes memory.db "Funes validation" "Wine"
 ```
 
 The first invocation records a shared experience. The second evokes
@@ -47,6 +56,7 @@ the committed memory into a snapshot without changing its meaning.
 - [Connect an agent or application](doc/integration.md): startup, MCP, C, and WebAssembly.
 - [How memory works](doc/memory.md): association, reinforcement, and recency.
 - [Related work](doc/related-work.md): comparable memory systems and how Funes differs.
+- [Changelog](CHANGELOG.md): version history and memory format compatibility.
 
 ## License
 

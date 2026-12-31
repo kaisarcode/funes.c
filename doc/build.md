@@ -42,7 +42,18 @@ make test wasm
 Windows runtime tests use Wine. WebAssembly tests use Node.js.
 On native Linux, `make test valgrind` runs the native suite under
 Valgrind. Use `make dist` to package the native build or `make dist all`
-to package the available builds after `make all`.
+to package the available builds after `make all`. Packaging requires
+`zip` and does not rebuild, install, or publish the product.
+
+Archives are written to `dist/funes-<platform>-<architecture>.zip`.
+Each contains one `funes/` directory with the target's artifacts, C
+header, and dependency licenses. Extract the matching archive; for
+native CLI targets, keep the bundled libraries alongside the executable
+and run `./funes --version` (or `funes.exe --version` on Windows).
+
+iOS packages contain static libraries rather than an executable.
+WebAssembly packages contain the module and its static libraries.
+See [integration](integration.md) for library and MCP usage.
 
 Use `make clean` to remove generated build and packaging outputs, including
 those of the dependencies declared by this project and their nested
